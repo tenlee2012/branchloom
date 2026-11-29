@@ -18,6 +18,11 @@ const destinations = computed(() => [
     active: route.path.endsWith('/manage/publication'),
   },
   {
+    label: t('关系类型'),
+    path: `/project/${projectId.value}/manage/relation-types`,
+    active: route.path.endsWith('/manage/relation-types'),
+  },
+  {
     label: t('备份与历史'),
     path: `/project/${projectId.value}/manage/history`,
     active: route.path.endsWith('/manage/history'),

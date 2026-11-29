@@ -1,6 +1,8 @@
 import { t } from '../i18n'
 import type { PrototypeState } from '../domain/types'
+import { isValidProjectDisplayStyle } from '../domain/displayStyle'
 import { isPlaceCoordinates } from '../domain/placeCoordinates'
+import { isRelationType } from '../domain/relationTypes'
 
 export const PROTOTYPE_STORAGE_KEY = 'branchloom.prototype.v1'
 export const SNAPSHOT_PAYLOADS_STORAGE_KEY = 'branchloom.prototype.v1.snapshot-payloads'
@@ -10,18 +12,33 @@ export const SNAPSHOT_PAYLOADS_RECOVERY_STORAGE_PREFIX =
 export const TRANSACTION_RECOVERY_STORAGE_PREFIX = 'branchloom.prototype.v1.transaction.recovery.'
 export const TRANSACTION_STORAGE_KEY = 'branchloom.prototype.v1.transaction'
 
-export type RepositoryErrorCode = 'not-found' | 'validation' | 'storage' | 'corrupt'
+export type RepositoryErrorCode = 'not-found' | 'validation' | 'conflict' | 'storage' | 'corrupt'
 
 export class RepositoryError extends Error {
   readonly code: RepositoryErrorCode
+  readonly detailCode?: string
   override readonly cause: unknown
 
-  constructor(code: RepositoryErrorCode, message: string, options?: { cause?: unknown }) {
+  constructor(
+    code: RepositoryErrorCode,
+    message: string,
+    options?: { cause?: unknown; detailCode?: string },
+  ) {
     super(message)
     this.name = 'RepositoryError'
     this.code = code
+    this.detailCode = options?.detailCode
     this.cause = options?.cause
   }
+}
+
+export function isRelationTypeInUseError(error: unknown): boolean {
+  if (error instanceof RepositoryError) {
+    if (error.detailCode === 'RELATION_TYPE_IN_USE') return true
+    if (error.message.includes('RELATION_TYPE_IN_USE')) return true
+  }
+  if (error instanceof Error && error.message.includes('RELATION_TYPE_IN_USE')) return true
+  return typeof error === 'string' && error.includes('RELATION_TYPE_IN_USE')
 }
 
 export type PrototypeStorage = Pick<
@@ -83,8 +100,20 @@ function normalizeKnownNullableOptionals(value: unknown): void {
   if (Array.isArray(projects)) {
     for (const project of projects) {
       if (!isRecord(project)) continue
-      for (const key of ['coverUrl', 'defaultPersonId', 'lastBackupAt', 'backupSchedule']) {
+      for (const key of ['coverUrl', 'defaultPersonId', 'lastBackupAt', 'backupSchedule', 'displayStyle']) {
         if (project[key] === null) delete project[key]
+      }
+      if (isRecord(project.displayStyle) && project.displayStyle.edgeRouting === null) {
+        delete project.displayStyle.edgeRouting
+      }
+    }
+  }
+  const relationships = value.relationships
+  if (Array.isArray(relationships)) {
+    for (const relationship of relationships) {
+      if (!isRecord(relationship)) continue
+      for (const key of ['relationTypeId', 'certainty', 'tradition', 'placeId', 'start', 'end']) {
+        if (relationship[key] === null) delete relationship[key]
       }
     }
   }
@@ -138,6 +167,7 @@ function isProject(value: unknown): boolean {
     isString(value.updatedAt) &&
     isOptional(value.lastBackupAt, isString) &&
     isOptional(value.backupSchedule, (candidate) => isOneOf(candidate, ['off', 'daily', 'weekly'])) &&
+    isOptional(value.displayStyle, isValidProjectDisplayStyle) &&
     isOptional(value.publicationPlans, (candidate) => Array.isArray(candidate) && candidate.every(isRecord))
 }
 
@@ -182,15 +212,24 @@ function isRelationship(value: unknown): boolean {
     !hasEntityIdentity(value) ||
     !isString(value.fromPersonId) ||
     !isString(value.toPersonId) ||
+    !isOptional(value.relationTypeId, isString) ||
+    !isOptional(value.certainty, (candidate) => isOneOf(candidate, ['confirmed', 'disputed', 'legendary'])) ||
+    !isOptional(value.tradition, isString) ||
     !isOptional(value.start, isGenealogyDate) ||
     !isOptional(value.end, isGenealogyDate) ||
     !isOptional(value.placeId, isString) ||
     !isString(value.notes) ||
     !isStringArray(value.sourceIds)) return false
-  return value.category === 'parent'
-    ? isOneOf(value.type, ['biological', 'adoptive', 'step', 'guardian'])
-    : value.category === 'partner' &&
-      isOneOf(value.type, ['engaged', 'married', 'partner', 'separated', 'divorced'])
+  const isCustom = value.type === 'custom'
+  if (isCustom && (!isString(value.relationTypeId) || !value.relationTypeId.trim())) return false
+  if (!isCustom && value.relationTypeId !== undefined) return false
+  if (value.category === 'parent') {
+    return isOneOf(value.type, ['biological', 'adoptive', 'step', 'guardian', 'custom'])
+  }
+  if (value.category === 'partner') {
+    return isOneOf(value.type, ['engaged', 'married', 'partner', 'separated', 'divorced', 'custom'])
+  }
+  return value.category === 'association' && value.type === 'custom'
 }
 
 function isEvent(value: unknown): boolean {
@@ -348,6 +387,7 @@ export function isPrototypeState(value: unknown): value is PrototypeState {
     isArrayOf(value.organizations, isOrganization) &&
     isArrayOf(value.careers, isCareer) &&
     isArrayOf(value.personTitles, isPersonTitle) &&
+    isOptional(value.relationTypes, (candidate) => isArrayOf(candidate, isRelationType)) &&
     isArrayOf(value.relationships, isRelationship) &&
     isArrayOf(value.events, isEvent) &&
     isArrayOf(value.places, isPlace) &&
@@ -442,6 +482,12 @@ function snapshotProjectPayload(
     ...state.personTitles.filter(({ projectId }) => projectId !== snapshot.projectId),
     ...personTitles,
   ]
+  if (state.relationTypes) {
+    next.relationTypes = [
+      ...state.relationTypes.filter(({ projectId }) => projectId !== snapshot.projectId),
+      ...state.relationTypes.filter(({ projectId }) => projectId === snapshot.projectId),
+    ]
+  }
   next.relationships = [
     ...state.relationships.filter(({ projectId }) => projectId !== snapshot.projectId),
     ...relationships,
@@ -546,9 +592,13 @@ function isSnapshotProjectPayloadValid(
     (!jurisdictionPlaceId || placeIds.has(jurisdictionPlaceId)) &&
     (!appointedByPersonId || personIds.has(appointedByPersonId)) &&
     ids.every((id) => sourceIds.has(id)))) return false
-  if (!relationships.every(({ fromPersonId, toPersonId, placeId, sourceIds: ids }) =>
+  const relationTypeIds = new Set((payload.relationTypes ?? [])
+    .filter(({ projectId }) => projectId === snapshot.projectId)
+    .map(({ id }) => id))
+  if (!relationships.every(({ fromPersonId, toPersonId, placeId, sourceIds: ids, type, relationTypeId }) =>
     personIds.has(fromPersonId) &&
     personIds.has(toPersonId) &&
+    (type !== 'custom' || (Boolean(relationTypeId) && relationTypeIds.has(relationTypeId!))) &&
     (!placeId || placeIds.has(placeId)) &&
     ids.every((id) => sourceIds.has(id)))) return false
   if (!events.every(({ participantIds, participantRoles, placeId, sourceIds: ids }) =>

@@ -5,9 +5,27 @@ export type UUID = string
 export type SaveStatus = 'idle' | 'saving' | 'saved' | 'failed'
 export type PersonStatus = 'living' | 'deceased' | 'unknown'
 export type Sex = 'female' | 'male' | 'nonbinary' | 'unknown'
-export type ParentRelation = 'biological' | 'adoptive' | 'step' | 'guardian'
-export type PartnerRelation = 'engaged' | 'married' | 'partner' | 'separated' | 'divorced'
+export type RelationTopology = 'parent' | 'partner' | 'association'
+export type RelationDirection = 'directed' | 'symmetric'
+export type RelationLineStyle = 'solid' | 'long_dashed' | 'short_dashed' | 'dotted' | 'dash_dot'
+export type RelationColorToken = 'neutral' | 'blue' | 'green' | 'amber' | 'red' | 'purple' | 'teal'
+export type RelationTypePresetKey = 'general-clan' | 'myth-literature'
+export type RelationshipCategory = RelationTopology
+export type RelationshipCertainty = 'confirmed' | 'disputed' | 'legendary'
+export type BuiltinParentRelation = 'biological' | 'adoptive' | 'step' | 'guardian'
+export type ParentRelation = BuiltinParentRelation | 'custom'
+export type BuiltinPartnerRelation = 'engaged' | 'married' | 'partner' | 'separated' | 'divorced'
+export type PartnerRelation = BuiltinPartnerRelation | 'custom'
+export type AssociationRelation = 'custom'
 export type BackupSchedule = 'off' | 'daily' | 'weekly'
+export type GraphThemeId = 'atelier' | 'studio' | 'obsidian'
+export type GraphEdgeRouting = 'auto' | 'orthogonal' | 'bezier'
+export type ResolvedEdgeRouting = 'orthogonal' | 'bezier'
+
+export interface ProjectDisplayStyle {
+  theme: GraphThemeId
+  edgeRouting?: GraphEdgeRouting
+}
 export type PersonNameType =
   | 'personal'
   | 'courtesy'
@@ -42,6 +60,7 @@ export interface Project {
   updatedAt: string
   lastBackupAt?: string
   backupSchedule?: BackupSchedule
+  displayStyle?: ProjectDisplayStyle
   publicationPlans?: PublicationPlan[]
 }
 
@@ -78,13 +97,46 @@ export interface Person {
   updatedAt: string
 }
 
+export interface RelationType {
+  id: UUID
+  projectId: UUID
+  revision?: number
+  topology: RelationTopology
+  name: string
+  direction: RelationDirection
+  fromRole: string
+  toRole: string
+  lineStyle: RelationLineStyle
+  colorToken: RelationColorToken
+  description: string
+  sortOrder: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface RelationTypeUsage {
+  relationships: number
+  publicationPlans: number
+}
+
+export interface RelationTypePresetImportResult {
+  created: RelationType[]
+  skippedNames: string[]
+}
+
 export interface RelationshipBase {
   id: UUID
   projectId: UUID
   /** For parent relationships, from is the parent or guardian and to is the child or ward. */
   fromPersonId: UUID
-  /** Partner relationships are stored directionally but treated as symmetric by the UI. */
+  /** Symmetric relationships are normalized lexicographically on save. */
   toPersonId: UUID
+  /** Required iff type === 'custom'; references a same-project RelationType with matching topology. */
+  relationTypeId?: UUID
+  /** Defaults to 'confirmed' when omitted. */
+  certainty?: RelationshipCertainty
+  /** Optional tradition or source-variant note (max 120 chars). */
+  tradition?: string
   start?: GenealogyDate
   end?: GenealogyDate
   placeId?: UUID
@@ -102,7 +154,13 @@ export interface PartnerRelationship extends RelationshipBase {
   type: PartnerRelation
 }
 
-export type Relationship = ParentRelationship | PartnerRelationship
+export interface AssociationRelationship extends RelationshipBase {
+  category: 'association'
+  type: AssociationRelation
+  relationTypeId: UUID
+}
+
+export type Relationship = ParentRelationship | PartnerRelationship | AssociationRelationship
 
 export interface FamilyEvent {
   id: UUID
@@ -279,6 +337,7 @@ export interface PrototypeState {
   organizations: Organization[]
   careers: CareerRecord[]
   personTitles: PersonTitle[]
+  relationTypes?: RelationType[]
   relationships: Relationship[]
   events: FamilyEvent[]
   places: Place[]
@@ -360,7 +419,7 @@ export interface ProjectSummary {
 }
 
 export type PersonMergeSide = 'auto' | 'keep' | 'remove'
-export type RelationshipMergeField = 'start' | 'end' | 'placeId' | 'notes'
+export type RelationshipMergeField = 'start' | 'end' | 'placeId' | 'notes' | 'certainty' | 'tradition'
 
 export interface RelationshipConflictChoice {
   relationshipIds: [UUID, UUID]
@@ -482,6 +541,14 @@ export interface BranchloomRepository {
   listPersonTitles(projectId: UUID, personId?: UUID): Promise<PersonTitle[]>
   savePersonTitle(title: PersonTitle): Promise<PersonTitle>
   deletePersonTitle(titleId: UUID): Promise<void>
+  listRelationTypes(projectId: UUID): Promise<RelationType[]>
+  saveRelationType(relationType: RelationType, expectedRevision?: number): Promise<RelationType>
+  deleteRelationType(projectId: UUID, relationTypeId: UUID): Promise<void>
+  getRelationTypeUsage(projectId: UUID, relationTypeId: UUID): Promise<RelationTypeUsage>
+  importRelationTypePreset(
+    projectId: UUID,
+    presetKey: RelationTypePresetKey | string,
+  ): Promise<RelationTypePresetImportResult>
   listRelationships(projectId: UUID): Promise<Relationship[]>
   getRelationship(projectId: UUID, relationshipId: UUID): Promise<Relationship>
   saveRelationship(relationship: Relationship): Promise<Relationship>

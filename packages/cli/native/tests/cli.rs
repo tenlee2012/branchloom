@@ -1643,3 +1643,1171 @@ fn attachment_import_sets_a_person_avatar_from_an_absolute_local_file() {
         .join(hash)
         .is_file());
 }
+
+fn cli_create_project(data_path: &str, name: &str) -> String {
+    let (status, preview, stderr) = run(&[
+        "project",
+        "create",
+        "--data-dir",
+        data_path,
+        "--name",
+        name,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    let etag = preview["data"]["etag"].as_str().expect("project etag");
+    let (status, applied, stderr) = run(&[
+        "project",
+        "create",
+        "--data-dir",
+        data_path,
+        "--name",
+        name,
+        "--apply",
+        "--if-match",
+        etag,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    applied["data"]["target"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_owned()
+}
+
+fn cli_create_person(
+    data_path: &str,
+    project_id: &str,
+    file: &std::path::Path,
+    name: &str,
+) -> String {
+    fs::write(
+        file,
+        serde_json::to_vec(&json!({
+            "names": [{ "value": name, "type": "personal", "primary": true }],
+            "sex": "unknown",
+            "status": "unknown",
+        }))
+        .expect("serialize person"),
+    )
+    .expect("write person file");
+    let file_str = file.to_str().expect("UTF-8 path");
+    let (status, preview, stderr) = run(&[
+        "person",
+        "create",
+        "--data-dir",
+        data_path,
+        "--project",
+        project_id,
+        "--input",
+        file_str,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    let etag = preview["data"]["etag"].as_str().expect("person etag");
+    let (status, applied, stderr) = run(&[
+        "person",
+        "create",
+        "--data-dir",
+        data_path,
+        "--project",
+        project_id,
+        "--input",
+        file_str,
+        "--apply",
+        "--if-match",
+        etag,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    applied["data"]["target"]["id"]
+        .as_str()
+        .expect("person id")
+        .to_owned()
+}
+
+#[test]
+fn relation_type_lifecycle_usage_in_use_guard_and_preset_idempotency() {
+    let data_dir = tempdir().expect("create CLI data directory");
+    let data_path = data_dir.path().to_str().expect("UTF-8 path");
+
+    // 1. doctor & describe
+    let (status, doc, stderr) = run(&["doctor", "--data-dir", data_path, "--output", "json"]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(
+        doc["data"]["database"]["supportedSchemaVersion"],
+        branchloom_core::application::SCHEMA_VERSION
+    );
+    assert!(doc["data"]["capabilities"]
+        .as_array()
+        .expect("capabilities")
+        .contains(&json!("relation-type.write-schema")));
+
+    let (status, described, stderr) = run(&["relation-type", "describe", "--output", "json"]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(described["data"]["schemaStatus"], "published");
+    assert_eq!(
+        described["data"]["actions"],
+        json!([
+            "describe",
+            "list",
+            "get",
+            "create",
+            "update",
+            "delete",
+            "usage",
+            "import-preset"
+        ])
+    );
+
+    let project_id = cli_create_project(data_path, "Relation Type CLI");
+
+    // 2. create preview + apply
+    let create_file = data_dir.path().join("mentor-type.json");
+    fs::write(
+        &create_file,
+        serde_json::to_vec(&json!({
+            "topology": "association",
+            "name": "师徒",
+            "direction": "directed",
+            "fromRole": "师父",
+            "toRole": "徒弟",
+            "lineStyle": "dash_dot",
+            "colorToken": "amber",
+            "description": "传道授业",
+            "sortOrder": 10
+        }))
+        .expect("serialize relation type"),
+    )
+    .expect("write relation type file");
+    let create_path = create_file.to_str().expect("UTF-8 path");
+
+    let (status, preview, stderr) = run(&[
+        "relation-type",
+        "create",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--input",
+        create_path,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(preview["data"]["status"], "preview");
+    assert_eq!(preview["data"]["highRisk"], false);
+    let create_etag = preview["data"]["etag"].as_str().expect("create etag");
+
+    let (status, created, stderr) = run(&[
+        "relation-type",
+        "create",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--input",
+        create_path,
+        "--apply",
+        "--if-match",
+        create_etag,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(created["data"]["status"], "applied");
+    assert!(created["data"]["changeSetId"].as_str().is_some());
+    let mentor_type_id = created["data"]["target"]["id"]
+        .as_str()
+        .expect("mentor type id")
+        .to_owned();
+
+    // Duplicate normalized name rejected in preview
+    let dup_file = data_dir.path().join("mentor-dup.json");
+    fs::write(
+        &dup_file,
+        serde_json::to_vec(&json!({
+            "topology": "association",
+            "name": " 师 徒 ",
+            "direction": "directed",
+            "fromRole": "师",
+            "toRole": "徒",
+            "lineStyle": "solid",
+            "colorToken": "blue"
+        }))
+        .expect("serialize dup"),
+    )
+    .expect("write dup");
+    let (status, dup_err, _) = run(&[
+        "relation-type",
+        "create",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--input",
+        dup_file.to_str().expect("UTF-8 path"),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 2);
+    assert_eq!(dup_err["error"]["code"], "VALIDATION_ERROR");
+
+    // 3. list, get, usage, update
+    let (status, listed, stderr) = run(&[
+        "relation-type",
+        "list",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--topology",
+        "association",
+        "--direction",
+        "directed",
+        "--fields",
+        "id,name",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(listed["data"].as_array().expect("list").len(), 1);
+    assert_eq!(listed["data"][0]["name"], "师徒");
+
+    let (status, fetched, stderr) = run(&[
+        "relation-type",
+        "get",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--id",
+        &mentor_type_id,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(fetched["data"]["fromRole"], "师父");
+
+    // --preview and unknown options are rejected on relation-type get & delete
+    let (status, get_preview_err, _) = run(&[
+        "relation-type",
+        "get",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--id",
+        &mentor_type_id,
+        "--preview",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 2);
+    assert_eq!(get_preview_err["error"]["code"], "UNKNOWN_OPTION");
+
+    let (status, del_preview_err, _) = run(&[
+        "relation-type",
+        "delete",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--id",
+        &mentor_type_id,
+        "--preview",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 2);
+    assert_eq!(del_preview_err["error"]["code"], "UNKNOWN_OPTION");
+
+    let (status, usage, stderr) = run(&[
+        "relation-type",
+        "usage",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--id",
+        &mentor_type_id,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(usage["data"]["relationships"], 0);
+    assert_eq!(usage["data"]["publicationPlans"], 0);
+
+    let update_file = data_dir.path().join("mentor-update.json");
+    fs::write(
+        &update_file,
+        serde_json::to_vec(&json!({ "description": "传道授业与引导", "sortOrder": 15 }))
+            .expect("serialize update"),
+    )
+    .expect("write update");
+    let update_path = update_file.to_str().expect("UTF-8 path");
+    let (status, upd_preview, _) = run(&[
+        "relation-type",
+        "update",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--id",
+        &mentor_type_id,
+        "--input",
+        update_path,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    let upd_etag = upd_preview["data"]["etag"].as_str().expect("update etag");
+    let (status, updated, _) = run(&[
+        "relation-type",
+        "update",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--id",
+        &mentor_type_id,
+        "--input",
+        update_path,
+        "--apply",
+        "--if-match",
+        upd_etag,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert_eq!(updated["data"]["record"]["sortOrder"], 15);
+    assert!(updated["data"]["changeSetId"].as_str().is_some());
+
+    // 4. import-preset idempotency
+    let (status, preset_preview, stderr) = run(&[
+        "relation-type",
+        "import-preset",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--preset",
+        "myth-literature",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(preset_preview["data"]["skippedNames"], json!(["师徒"]));
+    let preset_etag = preset_preview["data"]["etag"]
+        .as_str()
+        .expect("preset etag");
+
+    let (status, preset_applied, stderr) = run(&[
+        "relation-type",
+        "import-preset",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--preset",
+        "myth-literature",
+        "--apply",
+        "--if-match",
+        preset_etag,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(preset_applied["data"]["skippedNames"], json!(["师徒"]));
+    assert_eq!(
+        preset_applied["data"]["created"]
+            .as_array()
+            .expect("created")
+            .len(),
+        5
+    );
+    assert!(preset_applied["data"]["changeSetId"].as_str().is_some());
+
+    // Second run is idempotent: skips all 6 preset names
+    let (status, preset_preview2, _) = run(&[
+        "relation-type",
+        "import-preset",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--preset",
+        "myth-literature",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert_eq!(
+        preset_preview2["data"]["willCreate"]
+            .as_array()
+            .expect("willCreate")
+            .len(),
+        0
+    );
+    let preset_etag2 = preset_preview2["data"]["etag"]
+        .as_str()
+        .expect("preset etag 2");
+    let (status, preset_applied2, _) = run(&[
+        "relation-type",
+        "import-preset",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--preset",
+        "myth-literature",
+        "--apply",
+        "--if-match",
+        preset_etag2,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert_eq!(
+        preset_applied2["data"]["created"]
+            .as_array()
+            .expect("created2")
+            .len(),
+        0
+    );
+    assert_eq!(
+        preset_applied2["data"]["skippedNames"]
+            .as_array()
+            .expect("skipped2")
+            .len(),
+        6
+    );
+
+    // 5. Reference mentor type in a custom relationship -> lock direction + block delete
+    let silenus_id = cli_create_person(
+        data_path,
+        &project_id,
+        &data_dir.path().join("silenus.json"),
+        "西勒诺斯",
+    );
+    let dionysus_id = cli_create_person(
+        data_path,
+        &project_id,
+        &data_dir.path().join("dionysus.json"),
+        "狄俄尼索斯",
+    );
+    let rel_file = data_dir.path().join("silenus-dionysus.json");
+    fs::write(
+        &rel_file,
+        serde_json::to_vec(&json!({
+            "category": "association",
+            "type": "custom",
+            "relationTypeId": mentor_type_id,
+            "fromPersonId": silenus_id,
+            "toPersonId": dionysus_id,
+            "certainty": "legendary",
+            "tradition": "古希腊狄俄尼索斯神话",
+            "sourceIds": [],
+            "notes": "西勒诺斯作为狄俄尼索斯的师父。"
+        }))
+        .expect("serialize custom rel"),
+    )
+    .expect("write custom rel");
+    let rel_path = rel_file.to_str().expect("UTF-8 path");
+    let (status, rel_preview, _) = run(&[
+        "relationship",
+        "add",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--input",
+        rel_path,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert_eq!(rel_preview["data"]["highRisk"], true);
+    let rel_etag = rel_preview["data"]["etag"].as_str().expect("rel etag");
+    let rel_confirm = rel_preview["data"]["destructiveConfirmation"]
+        .as_str()
+        .expect("rel confirm");
+    let (status, rel_applied, _) = run(&[
+        "relationship",
+        "add",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--input",
+        rel_path,
+        "--apply",
+        "--if-match",
+        rel_etag,
+        "--confirm-destructive",
+        rel_confirm,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert_eq!(rel_applied["data"]["record"]["certainty"], "legendary");
+    assert_eq!(
+        rel_applied["data"]["record"]["tradition"],
+        "古希腊狄俄尼索斯神话"
+    );
+    let relationship_id = rel_applied["data"]["target"]["id"]
+        .as_str()
+        .expect("rel id")
+        .to_owned();
+
+    // Exact duplicate relationship is fast-failed in preview
+    let (status, dup_rel_err, _) = run(&[
+        "relationship",
+        "add",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--input",
+        rel_path,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 2);
+    assert_eq!(dup_rel_err["error"]["code"], "VALIDATION_ERROR");
+
+    // usage now reports 1 relationship
+    let (status, usage, _) = run(&[
+        "relation-type",
+        "usage",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--id",
+        &mentor_type_id,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert_eq!(usage["data"]["relationships"], 1);
+
+    // Direction lock while referenced
+    let flip_file = data_dir.path().join("flip.json");
+    fs::write(
+        &flip_file,
+        serde_json::to_vec(&json!({ "direction": "symmetric" })).expect("serialize flip"),
+    )
+    .expect("write flip");
+    let (status, flip_err, _) = run(&[
+        "relation-type",
+        "update",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--id",
+        &mentor_type_id,
+        "--input",
+        flip_file.to_str().expect("UTF-8 path"),
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 2);
+    assert_eq!(flip_err["error"]["code"], "VALIDATION_ERROR");
+
+    // Delete rejected with RELATION_TYPE_IN_USE (exit code 4)
+    let (status, in_use_err, _) = run(&[
+        "relation-type",
+        "delete",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--id",
+        &mentor_type_id,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 4);
+    assert_eq!(in_use_err["error"]["code"], "RELATION_TYPE_IN_USE");
+    assert_eq!(in_use_err["error"]["details"]["relationships"], 1);
+    assert_eq!(
+        in_use_err["error"]["details"]["relationshipIds"],
+        json!([relationship_id])
+    );
+
+    // Remove relationship, then delete relation-type succeeds with destructive confirmation
+    let (status, rm_preview, _) = run(&[
+        "relationship",
+        "remove",
+        "--data-dir",
+        data_path,
+        "--id",
+        &relationship_id,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    let rm_etag = rm_preview["data"]["etag"].as_str().expect("rm etag");
+    let rm_confirm = rm_preview["data"]["destructiveConfirmation"]
+        .as_str()
+        .expect("rm confirm");
+    let (status, _, _) = run(&[
+        "relationship",
+        "remove",
+        "--data-dir",
+        data_path,
+        "--id",
+        &relationship_id,
+        "--apply",
+        "--if-match",
+        rm_etag,
+        "--confirm-destructive",
+        rm_confirm,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+
+    let (status, del_preview, _) = run(&[
+        "relation-type",
+        "delete",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--id",
+        &mentor_type_id,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert_eq!(del_preview["data"]["highRisk"], true);
+    let del_etag = del_preview["data"]["etag"].as_str().expect("del etag");
+    let del_confirm = del_preview["data"]["destructiveConfirmation"]
+        .as_str()
+        .expect("del confirm");
+    let (status, del_applied, stderr) = run(&[
+        "relation-type",
+        "delete",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--id",
+        &mentor_type_id,
+        "--apply",
+        "--if-match",
+        del_etag,
+        "--confirm-destructive",
+        del_confirm,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(del_applied["data"]["status"], "applied");
+    assert!(del_applied["data"]["changeSetId"].as_str().is_some());
+}
+
+#[test]
+fn dionysus_multi_relationship_batch_and_gedcom_loss_reporting() {
+    let data_dir = tempdir().expect("create CLI data directory");
+    let data_path = data_dir.path().to_str().expect("UTF-8 path");
+    let project_id = cli_create_project(data_path, "酒神颂人物关系网");
+
+    // Import myth-literature preset
+    let (status, preview, _) = run(&[
+        "relation-type",
+        "import-preset",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--preset",
+        "myth-literature",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    let preset_etag = preview["data"]["etag"].as_str().expect("preset etag");
+    let (status, imported, _) = run(&[
+        "relation-type",
+        "import-preset",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--preset",
+        "myth-literature",
+        "--apply",
+        "--if-match",
+        preset_etag,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    let find_type = |name: &str| -> String {
+        imported["data"]["created"]
+            .as_array()
+            .expect("created types")
+            .iter()
+            .find(|item| item["name"] == name)
+            .unwrap_or_else(|| panic!("missing preset type {name}"))["id"]
+            .as_str()
+            .expect("id")
+            .to_owned()
+    };
+    let gestation_id = find_type("二次孕育");
+    let mentor_id = find_type("师徒");
+    let rival_id = find_type("宿敌");
+    let devotee_id = find_type("神祇与信徒");
+
+    // Atomic batch with missing relationTypeId fails cleanly with zero writes
+    let bad_batch = data_dir.path().join("bad-batch.json");
+    fs::write(
+        &bad_batch,
+        serde_json::to_vec(&json!({
+            "actions": [
+                {
+                    "resource": "person",
+                    "action": "create",
+                    "ref": "a",
+                    "payload": { "names": [{ "value": "临时角色A", "type": "personal", "primary": true }] }
+                },
+                {
+                    "resource": "relationship",
+                    "action": "add",
+                    "payload": {
+                        "fromPersonId": { "ref": "a" },
+                        "toPersonId": { "ref": "a" },
+                        "category": "association",
+                        "type": "custom",
+                        "relationTypeId": "nonexistent-rt"
+                    }
+                }
+            ]
+        }))
+        .expect("serialize bad batch"),
+    )
+    .expect("write bad batch");
+    let (status, bad_err, _) = run(&[
+        "batch",
+        "run",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--input",
+        bad_batch.to_str().expect("UTF-8 path"),
+        "--output",
+        "json",
+    ]);
+    assert_ne!(status, 0);
+    assert_eq!(bad_err["ok"], false);
+    let (_, people_after_bad, _) = run(&[
+        "person",
+        "list",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(
+        people_after_bad["data"].as_array().expect("people").len(),
+        0
+    );
+
+    // Atomic batch creating Dionysus mythology multi-relationship network
+    let batch_file = data_dir.path().join("dionysus-batch.json");
+    fs::write(
+        &batch_file,
+        serde_json::to_vec(&json!({
+            "actions": [
+                {
+                    "resource": "person",
+                    "action": "create",
+                    "ref": "zeus",
+                    "payload": { "names": [{ "value": "宙斯", "type": "personal", "primary": true }], "sex": "male", "status": "unknown" }
+                },
+                {
+                    "resource": "person",
+                    "action": "create",
+                    "ref": "hera",
+                    "payload": { "names": [{ "value": "赫拉", "type": "personal", "primary": true }], "sex": "female", "status": "unknown" }
+                },
+                {
+                    "resource": "person",
+                    "action": "create",
+                    "ref": "semele",
+                    "payload": { "names": [{ "value": "塞墨勒", "type": "personal", "primary": true }], "sex": "female", "status": "deceased" }
+                },
+                {
+                    "resource": "person",
+                    "action": "create",
+                    "ref": "dionysus",
+                    "payload": { "names": [{ "value": "狄俄尼索斯", "type": "personal", "primary": true }], "sex": "male", "status": "unknown" }
+                },
+                {
+                    "resource": "person",
+                    "action": "create",
+                    "ref": "silenus",
+                    "payload": { "names": [{ "value": "西勒诺斯", "type": "personal", "primary": true }], "sex": "male", "status": "unknown" }
+                },
+                {
+                    "resource": "person",
+                    "action": "create",
+                    "ref": "maenads",
+                    "payload": { "names": [{ "value": "迈那得斯", "type": "personal", "primary": true }], "sex": "female", "status": "unknown" }
+                },
+                {
+                    "resource": "relationship",
+                    "action": "add",
+                    "payload": { "fromPersonId": { "ref": "zeus" }, "toPersonId": { "ref": "hera" }, "category": "partner", "type": "married" }
+                },
+                {
+                    "resource": "relationship",
+                    "action": "add",
+                    "payload": { "fromPersonId": { "ref": "zeus" }, "toPersonId": { "ref": "semele" }, "category": "partner", "type": "partner" }
+                },
+                {
+                    "resource": "relationship",
+                    "action": "add",
+                    "payload": { "fromPersonId": { "ref": "zeus" }, "toPersonId": { "ref": "dionysus" }, "category": "parent", "type": "biological" }
+                },
+                {
+                    "resource": "relationship",
+                    "action": "add",
+                    "payload": {
+                        "fromPersonId": { "ref": "zeus" },
+                        "toPersonId": { "ref": "dionysus" },
+                        "category": "parent",
+                        "type": "custom",
+                        "relationTypeId": gestation_id,
+                        "certainty": "legendary",
+                        "tradition": "欧里庇得斯《酒神的伴侣》"
+                    }
+                },
+                {
+                    "resource": "relationship",
+                    "action": "add",
+                    "payload": {
+                        "fromPersonId": { "ref": "silenus" },
+                        "toPersonId": { "ref": "dionysus" },
+                        "category": "association",
+                        "type": "custom",
+                        "relationTypeId": mentor_id,
+                        "certainty": "legendary"
+                    }
+                },
+                {
+                    "resource": "relationship",
+                    "action": "add",
+                    "payload": {
+                        "fromPersonId": { "ref": "hera" },
+                        "toPersonId": { "ref": "dionysus" },
+                        "category": "association",
+                        "type": "custom",
+                        "relationTypeId": rival_id,
+                        "certainty": "legendary",
+                        "tradition": "赫西俄德与俄耳甫斯传统"
+                    }
+                },
+                {
+                    "resource": "relationship",
+                    "action": "add",
+                    "payload": {
+                        "fromPersonId": { "ref": "dionysus" },
+                        "toPersonId": { "ref": "maenads" },
+                        "category": "association",
+                        "type": "custom",
+                        "relationTypeId": devotee_id
+                    }
+                }
+            ]
+        }))
+        .expect("serialize dionysus batch"),
+    )
+    .expect("write dionysus batch");
+    let batch_path = batch_file.to_str().expect("UTF-8 path");
+
+    let (status, batch_preview, stderr) = run(&[
+        "batch",
+        "run",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--input",
+        batch_path,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(batch_preview["data"]["highRisk"], true);
+    let batch_etag = batch_preview["data"]["etag"].as_str().expect("batch etag");
+    let batch_confirm = batch_preview["data"]["destructiveConfirmation"]
+        .as_str()
+        .expect("batch confirm");
+
+    let (status, batch_applied, stderr) = run(&[
+        "batch",
+        "run",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--input",
+        batch_path,
+        "--apply",
+        "--if-match",
+        batch_etag,
+        "--confirm-destructive",
+        batch_confirm,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(batch_applied["data"]["status"], "applied");
+    assert!(batch_applied["data"]["changeSetId"].as_str().is_some());
+
+    // Verify both Zeus->Dionysus relationships (biological + custom 二次孕育) coexist
+    let (status, rels, _) = run(&[
+        "relationship",
+        "list",
+        "--data-dir",
+        data_path,
+        "--project",
+        &project_id,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert_eq!(rels["data"].as_array().expect("relationships").len(), 7);
+
+    // GEDCOM export preview and apply both report skipped custom relationships and relation types
+    let gedcom_dest = data_dir.path().join("dionysus.ged");
+    let gedcom_path = gedcom_dest.to_str().expect("UTF-8 path");
+    let (status, ged_preview, stderr) = run(&[
+        "project",
+        "export",
+        "--data-dir",
+        data_path,
+        "--id",
+        &project_id,
+        "--destination",
+        gedcom_path,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(ged_preview["data"]["format"], "gedcom");
+    assert_eq!(
+        ged_preview["data"]["summary"]["skippedCustomRelationships"],
+        4
+    );
+    assert_eq!(ged_preview["data"]["summary"]["skippedRelationTypes"], 6);
+    assert!(!ged_preview["data"]["warnings"]
+        .as_array()
+        .expect("preview warnings")
+        .is_empty());
+    let ged_etag = ged_preview["data"]["etag"].as_str().expect("ged etag");
+
+    let (status, ged_applied, stderr) = run(&[
+        "project",
+        "export",
+        "--data-dir",
+        data_path,
+        "--id",
+        &project_id,
+        "--destination",
+        gedcom_path,
+        "--apply",
+        "--if-match",
+        ged_etag,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(
+        ged_applied["data"]["summary"]["skippedCustomRelationships"],
+        4
+    );
+    assert_eq!(ged_applied["data"]["summary"]["skippedRelationTypes"], 6);
+    assert!(gedcom_dest.is_file());
+}
+
+#[test]
+fn project_update_and_exchange_preserve_display_style() {
+    let data_dir = tempdir().expect("create CLI data directory");
+    let data_path = data_dir.path().to_str().expect("UTF-8 path");
+    let mut service = ApplicationService::open(database_path(data_dir.path())).expect("open core");
+    let created = service
+        .create_project_with_id(
+            "project-styled-cli".to_owned(),
+            NewProject {
+                name: "CLI 风格家谱".to_owned(),
+                description: "初始".to_owned(),
+            },
+        )
+        .expect("create project");
+    let rev = service.data_revision().expect("revision");
+    service
+        .update_project_value_if_revision(
+            &created.id,
+            &json!({
+                "displayStyle": {
+                    "theme": "studio",
+                    "edgeRouting": "orthogonal"
+                }
+            }),
+            rev,
+        )
+        .expect("set displayStyle");
+    drop(service);
+
+    let (status, preview, stderr) = run(&[
+        "project",
+        "update",
+        "--data-dir",
+        data_path,
+        "--id",
+        &created.id,
+        "--name",
+        "CLI 风格家谱（已改名）",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    let etag = preview["data"]["etag"].as_str().expect("update etag");
+
+    let (status, applied, stderr) = run(&[
+        "project",
+        "update",
+        "--data-dir",
+        data_path,
+        "--id",
+        &created.id,
+        "--name",
+        "CLI 风格家谱（已改名）",
+        "--apply",
+        "--if-match",
+        etag,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(
+        applied["data"]["record"]["displayStyle"],
+        json!({ "theme": "studio", "edgeRouting": "orthogonal" })
+    );
+
+    let (status, listed, stderr) = run(&[
+        "project",
+        "list",
+        "--data-dir",
+        data_path,
+        "--fields",
+        "id,displayStyle",
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(
+        listed["data"][0]["displayStyle"],
+        json!({ "theme": "studio", "edgeRouting": "orthogonal" })
+    );
+
+    let archive = data_dir.path().join("styled.blp");
+    let archive_path = archive.to_str().expect("UTF-8 archive path");
+    let (_, exp_preview, _) = run(&[
+        "project",
+        "export",
+        "--data-dir",
+        data_path,
+        "--id",
+        &created.id,
+        "--destination",
+        archive_path,
+        "--output",
+        "json",
+    ]);
+    let exp_etag = exp_preview["data"]["etag"].as_str().expect("export etag");
+    let (status, _, stderr) = run(&[
+        "project",
+        "export",
+        "--data-dir",
+        data_path,
+        "--id",
+        &created.id,
+        "--destination",
+        archive_path,
+        "--apply",
+        "--if-match",
+        exp_etag,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+
+    let import_dir = tempdir().expect("create import data directory");
+    let import_path = import_dir.path().to_str().expect("UTF-8 import path");
+    let (_, imp_preview, _) = run(&[
+        "project",
+        "import",
+        "--data-dir",
+        import_path,
+        "--source",
+        archive_path,
+        "--output",
+        "json",
+    ]);
+    let imp_etag = imp_preview["data"]["etag"].as_str().expect("import etag");
+    let (status, imp_applied, stderr) = run(&[
+        "project",
+        "import",
+        "--data-dir",
+        import_path,
+        "--source",
+        archive_path,
+        "--apply",
+        "--if-match",
+        imp_etag,
+        "--output",
+        "json",
+    ]);
+    assert_eq!(status, 0);
+    assert!(stderr.is_empty());
+    assert_eq!(
+        imp_applied["data"]["record"]["displayStyle"],
+        json!({ "theme": "studio", "edgeRouting": "orthogonal" })
+    );
+}

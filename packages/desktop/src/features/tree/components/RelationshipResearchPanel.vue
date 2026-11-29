@@ -14,10 +14,18 @@ import {
 } from '@tabler/icons-vue'
 import BaseButton from '../../../design-system/BaseButton.vue'
 import { getPrimaryName } from '../../../shared/domain/personNames'
+import {
+  formatRelationTypeSentence,
+  relationshipCertaintyLabels,
+} from '../../../shared/domain/relationTypes'
+import { useRelationTypesStore } from '../../../app/stores/relationTypes'
 import type {
+  BuiltinParentRelation,
+  BuiltinPartnerRelation,
   Citation,
   Person,
   Place,
+  RelationType,
   Relationship,
   Source,
 } from '../../../shared/domain/types'
@@ -30,6 +38,7 @@ const props = defineProps<{
   places: Place[]
   sources: Source[]
   citations: Citation[]
+  relationTypes?: RelationType[]
 }>()
 
 const emit = defineEmits<{
@@ -37,17 +46,25 @@ const emit = defineEmits<{
   edit: []
 }>()
 
-const relationshipLabels: Record<Relationship['type'], string> = {
-  biological: t('亲生'),
-  adoptive: t('收养'),
-  step: t('继亲'),
-  guardian: t('监护'),
-  engaged: t('订婚'),
-  married: t('婚姻'),
-  partner: t('事实伴侣'),
-  separated: t('分居'),
-  divorced: t('离异'),
+const relationTypesStore = useRelationTypesStore()
+
+const relationshipLabels: Record<BuiltinParentRelation | BuiltinPartnerRelation, string> = {
+  get biological() { return t('亲生') },
+  get adoptive() { return t('收养') },
+  get step() { return t('继亲') },
+  get guardian() { return t('监护') },
+  get engaged() { return t('订婚') },
+  get married() { return t('婚姻') },
+  get partner() { return t('事实伴侣') },
+  get separated() { return t('分居') },
+  get divorced() { return t('离异') },
 }
+
+const resolvedRelationType = computed<RelationType | undefined>(() => {
+  if (!props.relationship.relationTypeId) return undefined
+  return props.relationTypes?.find(({ id }) => id === props.relationship.relationTypeId)
+    ?? relationTypesStore.getById(props.relationship.relationTypeId, props.projectId)
+})
 
 function primaryName(person: Person | undefined) {
   return person ? getPrimaryName(person) : t('未知人物')
@@ -71,7 +88,25 @@ const fromPerson = computed(() =>
   props.people.find(({ id }) => id === props.relationship.fromPersonId))
 const toPerson = computed(() =>
   props.people.find(({ id }) => id === props.relationship.toPersonId))
-const relationshipLabel = computed(() => relationshipLabels[props.relationship.type])
+const relationshipLabel = computed(() => (
+  props.relationship.type === 'custom'
+    ? resolvedRelationType.value?.name ?? t('自定义关系')
+    : relationshipLabels[props.relationship.type]
+))
+const roleSentence = computed(() => (
+  resolvedRelationType.value
+    ? formatRelationTypeSentence(
+        resolvedRelationType.value,
+        primaryName(fromPerson.value),
+        primaryName(toPerson.value),
+      )
+    : ''
+))
+const certaintyLabel = computed(() => (
+  props.relationship.certainty && props.relationship.certainty !== 'confirmed'
+    ? relationshipCertaintyLabels[props.relationship.certainty]
+    : ''
+))
 const relationshipPlace = computed(() =>
   props.relationship.placeId
     ? props.places.find(({ id }) => id === props.relationship.placeId)?.name ?? t('地点未详')
@@ -135,6 +170,18 @@ function citationFor(sourceId: string) {
       </section>
 
       <dl class="relationship-research__facts">
+        <div v-if="roleSentence">
+          <dt>{{ t('双方角色') }}</dt>
+          <dd>{{ roleSentence }}</dd>
+        </div>
+        <div v-if="certaintyLabel">
+          <dt>{{ t('确定性／异说') }}</dt>
+          <dd>{{ certaintyLabel }}</dd>
+        </div>
+        <div v-if="relationship.tradition">
+          <dt>{{ t('传承／版本说明') }}</dt>
+          <dd>{{ relationship.tradition }}</dd>
+        </div>
         <div>
           <dt><IconCalendarEvent :size="18" aria-hidden="true" />{{ t('{0}日期', [relationshipLabel]) }}</dt>
           <dd>{{ relationship.start?.display ?? t('未记录') }}</dd>
@@ -204,6 +251,7 @@ function citationFor(sourceId: string) {
   grid-template-rows: auto minmax(0, 1fr) auto;
   border-left: 1px solid var(--color-border);
   background: var(--color-surface);
+  color: var(--color-text);
 }
 
 .relationship-research__header {
@@ -433,9 +481,9 @@ function citationFor(sourceId: string) {
   gap: .35rem;
   margin: 0;
   padding: .62rem;
-  border: 1px solid rgb(182 95 60 / 16%);
+  border: 1px solid color-mix(in srgb, var(--color-accent) 24%, var(--color-border));
   border-radius: .25rem;
-  background: rgb(255 253 248 / 72%);
+  background: var(--color-surface);
   color: var(--color-muted);
   font-size: .72rem;
   line-height: 1.65;

@@ -11,6 +11,11 @@ use branchloom_core::contract::{
 };
 use branchloom_core::core::error::CoreError;
 use branchloom_core::core::project::{NewProject, ProjectPatch};
+use branchloom_core::core::relation_type::{
+    builtin_relation_type_preset, normalize_and_validate_relation_type,
+    normalize_relation_type_name, normalize_relationship_endpoints, relationship_identity_key,
+    RelationDirection, RelationTopology, RelationType,
+};
 use branchloom_core::data_location::{
     database_path as canonical_database_path, default_data_directory, profile_data_directory,
 };
@@ -107,6 +112,9 @@ fn run(args: &[String]) -> CliResult<Value> {
             format!("Unknown resource {resource}"),
         )
     })?;
+    if resource == Resource::RelationType {
+        return dispatch_relation_type(action, args, &data_dir);
+    }
     dispatch_entity(resource, action, args, &data_dir)
 }
 
@@ -254,7 +262,7 @@ fn dispatch_project(action: &str, args: &[String], data_dir: &Path) -> CliResult
             "actions": ["describe", "list", "get", "create", "update", "delete", "snapshot", "export", "import"],
             "scope": null,
             "systemFields": ["id", "createdAt", "updatedAt"],
-            "readableFields": ["id", "name", "description", "defaultPersonId", "createdAt", "updatedAt"],
+            "readableFields": ["id", "name", "description", "defaultPersonId", "displayStyle", "createdAt", "updatedAt"],
             "filterFields": [],
             "includes": [],
             "exchangeFormats": ["blp", "gedcom"],
@@ -306,6 +314,10 @@ fn dispatch_project(action: &str, args: &[String], data_dir: &Path) -> CliResult
             )?))
         }
         "get" => {
+            ensure_allowed_options(
+                args,
+                &["--data-dir", "--profile", "--project", "--id", "--output"],
+            )?;
             let id = required_option(args, "--id")?;
             Ok(json!(service.get_project(&id).map_err(CliError::core)?))
         }
@@ -369,7 +381,11 @@ fn dispatch_project(action: &str, args: &[String], data_dir: &Path) -> CliResult
             let updated = service
                 .update_project_if_revision(
                     &id,
-                    ProjectPatch { name, description },
+                    ProjectPatch {
+                        name,
+                        description,
+                        display_style: None,
+                    },
                     expected_revision,
                 )
                 .map_err(CliError::core)?;
@@ -381,6 +397,19 @@ fn dispatch_project(action: &str, args: &[String], data_dir: &Path) -> CliResult
             }))
         }
         "delete" => {
+            ensure_allowed_options(
+                args,
+                &[
+                    "--data-dir",
+                    "--profile",
+                    "--project",
+                    "--id",
+                    "--output",
+                    "--apply",
+                    "--if-match",
+                    "--confirm-destructive",
+                ],
+            )?;
             let expected_revision = service.data_revision().map_err(CliError::core)?;
             let id = required_option(args, "--id")?;
             let current = json!(service.get_project(&id).map_err(CliError::core)?);
@@ -462,12 +491,32 @@ fn dispatch_project(action: &str, args: &[String], data_dir: &Path) -> CliResult
             let id = required_option(args, "--id")?;
             let destination = absolute_path_option(args, "--destination")?;
             let format = project_exchange_format(args, &destination)?;
-            let current = json!(service.get_project(&id).map_err(CliError::core)?);
+            let project = service.get_project(&id).map_err(CliError::core)?;
+            let preview_summary = if format == "gedcom" {
+                Some(
+                    service
+                        .preview_project_gedcom_export(&id)
+                        .map_err(CliError::core)?,
+                )
+            } else {
+                None
+            };
+            let current = if let Some(summary) = &preview_summary {
+                let revision = service.data_revision().map_err(CliError::core)?;
+                json!({ "project": project, "revision": revision, "summary": summary })
+            } else {
+                json!(project)
+            };
             let input = json!({ "id": id, "destination": destination, "format": format });
             let etag = etag("project.export", &id, &input, &current);
             if !flag(args, "--apply") {
                 let mut result = preview("project.export", &id, &etag, false, vec![]);
                 result["destination"] = json!(destination);
+                result["format"] = json!(format);
+                if let Some(summary) = preview_summary {
+                    result["warnings"] = json!(summary.warnings);
+                    result["summary"] = json!(summary);
+                }
                 return Ok(result);
             }
             require_match(args, &etag)?;
@@ -724,6 +773,448 @@ fn dispatch_github(action: &str, args: &[String], data_dir: &Path) -> CliResult<
     }
 }
 
+fn dispatch_relation_type(action: &str, args: &[String], data_dir: &Path) -> CliResult<Value> {
+    if action == "describe" {
+        ensure_allowed_options(args, &["--data-dir", "--profile", "--output"])?;
+        return Ok(describe_resource(Resource::RelationType));
+    }
+    fs::create_dir_all(data_dir).map_err(CliError::io)?;
+    let database_path = canonical_database_path(data_dir);
+    let mut service = ApplicationService::open(&database_path).map_err(CliError::core)?;
+    match action {
+        "list" => {
+            for argument in args.iter().filter(|argument| argument.starts_with("--")) {
+                if ![
+                    "--data-dir",
+                    "--profile",
+                    "--project",
+                    "--topology",
+                    "--direction",
+                    "--fields",
+                    "--output",
+                ]
+                .contains(&argument.as_str())
+                {
+                    return Err(CliError::usage(
+                        "UNKNOWN_OPTION",
+                        format!("Unknown option {argument}"),
+                    ));
+                }
+            }
+            let project_id = required_option(args, "--project")?;
+            let topology_filter = match option(args, "--topology") {
+                Some(raw) => Some(RelationTopology::parse(&raw).ok_or_else(|| {
+                    CliError::usage(
+                        "VALIDATION_ERROR",
+                        format!("Invalid --topology value: {raw}"),
+                    )
+                })?),
+                None => None,
+            };
+            let direction_filter = match option(args, "--direction") {
+                Some(raw) => Some(RelationDirection::parse(&raw).ok_or_else(|| {
+                    CliError::usage(
+                        "VALIDATION_ERROR",
+                        format!("Invalid --direction value: {raw}"),
+                    )
+                })?),
+                None => None,
+            };
+            let items = service
+                .list_relation_types(&project_id)
+                .map_err(CliError::core)?
+                .into_iter()
+                .filter(|item| topology_filter.is_none_or(|t| item.topology == t))
+                .filter(|item| direction_filter.is_none_or(|d| item.direction == d))
+                .map(serde_json::to_value)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(CliError::internal)?;
+            Ok(Value::Array(project_fields(
+                items,
+                option(args, "--fields"),
+            )?))
+        }
+        "get" => {
+            ensure_allowed_options(
+                args,
+                &["--data-dir", "--profile", "--project", "--id", "--output"],
+            )?;
+            let id = required_option(args, "--id")?;
+            let record = if let Some(project_id) = option(args, "--project") {
+                service
+                    .get_relation_type(&project_id, &id)
+                    .map_err(CliError::core)?
+                    .map(serde_json::to_value)
+                    .transpose()
+                    .map_err(CliError::internal)?
+            } else {
+                service
+                    .get_record(Resource::RelationType, &id)
+                    .map_err(CliError::core)?
+            };
+            record.ok_or_else(|| CliError::not_found("relation-type", &id))
+        }
+        "usage" => {
+            for argument in args.iter().filter(|argument| argument.starts_with("--")) {
+                if !["--data-dir", "--profile", "--project", "--id", "--output"]
+                    .contains(&argument.as_str())
+                {
+                    return Err(CliError::usage(
+                        "UNKNOWN_OPTION",
+                        format!("Unknown option {argument}"),
+                    ));
+                }
+            }
+            let project_id = required_option(args, "--project")?;
+            let id = required_option(args, "--id")?;
+            let usage = service
+                .get_relation_type_usage(&project_id, &id)
+                .map_err(CliError::core)?;
+            Ok(json!({
+                "id": id,
+                "projectId": project_id,
+                "relationships": usage.relationships,
+                "publicationPlans": usage.publication_plans,
+            }))
+        }
+        "import-preset" => {
+            for argument in args.iter().filter(|argument| argument.starts_with("--")) {
+                if ![
+                    "--data-dir",
+                    "--profile",
+                    "--project",
+                    "--preset",
+                    "--output",
+                    "--apply",
+                    "--if-match",
+                ]
+                .contains(&argument.as_str())
+                {
+                    return Err(CliError::usage(
+                        "UNKNOWN_OPTION",
+                        format!("Unknown option {argument}"),
+                    ));
+                }
+            }
+            let project_id = required_option(args, "--project")?;
+            let preset_key = required_option(args, "--preset")?;
+            let expected_revision = service.data_revision().map_err(CliError::core)?;
+            service.get_project(&project_id).map_err(CliError::core)?;
+            let preset_items = builtin_relation_type_preset(&preset_key).map_err(CliError::core)?;
+            let existing = service
+                .list_relation_types(&project_id)
+                .map_err(CliError::core)?;
+            let mut existing_keys = existing
+                .iter()
+                .map(|rt| (rt.topology, normalize_relation_type_name(&rt.name)))
+                .collect::<std::collections::BTreeSet<_>>();
+            let mut will_create = Vec::new();
+            let mut skipped_names = Vec::new();
+            for item in preset_items {
+                let key = (item.topology, normalize_relation_type_name(item.name));
+                if existing_keys.contains(&key) {
+                    skipped_names.push(item.name.to_owned());
+                } else {
+                    existing_keys.insert(key);
+                    will_create.push(json!({
+                        "topology": item.topology,
+                        "name": item.name,
+                        "direction": item.direction,
+                        "fromRole": item.from_role,
+                        "toRole": item.to_role,
+                        "lineStyle": item.line_style,
+                        "colorToken": item.color_token,
+                        "description": item.description,
+                        "sortOrder": item.sort_order,
+                    }));
+                }
+            }
+            let input = json!({ "projectId": project_id, "preset": preset_key });
+            let current = json!({ "revision": expected_revision, "existing": existing });
+            let etag = etag("relation-type.import-preset", &project_id, &input, &current);
+            if !flag(args, "--apply") {
+                let patch = will_create
+                    .iter()
+                    .map(|item| json!({ "op": "add", "path": "/relationTypes/-", "value": item }))
+                    .collect::<Vec<_>>();
+                return Ok(json!({
+                    "status": "preview",
+                    "operation": "relation-type.import-preset",
+                    "target": { "resource": "project", "id": project_id },
+                    "preset": preset_key,
+                    "willCreate": will_create,
+                    "skippedNames": skipped_names,
+                    "patch": patch,
+                    "affected": [{ "resource": "project", "id": project_id, "action": "relation-type.import-preset" }],
+                    "cascade": [],
+                    "warnings": [],
+                    "highRisk": false,
+                    "etag": etag,
+                }));
+            }
+            require_match(args, &etag)?;
+            let (result, change_set_id) = service
+                .import_relation_type_preset_from_cli_if_revision(
+                    &project_id,
+                    &preset_key,
+                    expected_revision,
+                )
+                .map_err(CliError::core)?;
+            Ok(json!({
+                "status": "applied",
+                "operation": "relation-type.import-preset",
+                "target": { "resource": "project", "id": project_id },
+                "preset": preset_key,
+                "created": result.created,
+                "skippedNames": result.skipped_names,
+                "changeSetId": change_set_id,
+            }))
+        }
+        "create" => {
+            let expected_revision = service.data_revision().map_err(CliError::core)?;
+            let project_id = required_option(args, "--project")?;
+            service.get_project(&project_id).map_err(CliError::core)?;
+            let raw_input = read_input(args, Resource::RelationType)?;
+            let mut prepared = service
+                .prepare_create_record(Resource::RelationType, &raw_input)
+                .map_err(CliError::core)?;
+            let existing = service
+                .list_relation_types(&project_id)
+                .map_err(CliError::core)?;
+            let current = json!({ "revision": expected_revision, "items": existing });
+            let target_id = preview_target_id("relation-type.create", &prepared, &current);
+            inject_system_fields(&mut prepared, &target_id, &project_id)?;
+            service
+                .validate_record(Resource::RelationType, &prepared)
+                .map_err(CliError::core)?;
+            let mut relation_type: RelationType = serde_json::from_value(prepared)
+                .map_err(|error| CliError::usage("VALIDATION_ERROR", error.to_string()))?;
+            normalize_and_validate_relation_type(&mut relation_type).map_err(CliError::core)?;
+            let candidate_name = normalize_relation_type_name(&relation_type.name);
+            if existing.iter().any(|item| {
+                item.topology == relation_type.topology
+                    && normalize_relation_type_name(&item.name) == candidate_name
+            }) {
+                return Err(CliError::core(CoreError::Validation(format!(
+                    "relation type '{}' already exists for topology '{}'",
+                    relation_type.name,
+                    relation_type.topology.as_str()
+                ))));
+            }
+            let preview_value = serde_json::to_value(&relation_type).map_err(CliError::internal)?;
+            let etag = etag("relation-type.create", &target_id, &preview_value, &current);
+            if !flag(args, "--apply") {
+                return Ok(entity_preview(
+                    "relation-type",
+                    "relation-type.create",
+                    &target_id,
+                    &etag,
+                    false,
+                    diff_values(&json!({}), &preview_value),
+                ));
+            }
+            require_match(args, &etag)?;
+            let (saved, change_set_id) = service
+                .save_relation_type_from_cli_if_revision(relation_type, expected_revision)
+                .map_err(CliError::core)?;
+            Ok(json!({
+                "status": "applied",
+                "operation": "relation-type.create",
+                "target": { "resource": "relation-type", "id": saved.id },
+                "changeSetId": change_set_id,
+                "record": saved,
+            }))
+        }
+        "update" => {
+            let expected_revision = service.data_revision().map_err(CliError::core)?;
+            let id = required_option(args, "--id")?;
+            let stored = service
+                .get_record(Resource::RelationType, &id)
+                .map_err(CliError::core)?
+                .ok_or_else(|| CliError::not_found("relation-type", &id))?;
+            let stored_rt: RelationType = serde_json::from_value(stored.clone())
+                .map_err(|error| CliError::usage("INVALID_RECORD", error.to_string()))?;
+            if let Some(requested_project) = option(args, "--project") {
+                if requested_project != stored_rt.project_id {
+                    return Err(CliError::usage(
+                        "INVALID_TARGET",
+                        "Relation type does not belong to the selected project",
+                    ));
+                }
+            }
+            let patch_input = read_input(args, Resource::RelationType)?;
+            service
+                .validate_update_record_input(Resource::RelationType, &patch_input)
+                .map_err(CliError::core)?;
+            let mut merged = stored.clone();
+            merge_object(&mut merged, patch_input)?;
+            inject_system_fields(&mut merged, &id, &stored_rt.project_id)?;
+            service
+                .validate_record(Resource::RelationType, &merged)
+                .map_err(CliError::core)?;
+            let mut updated_rt: RelationType = serde_json::from_value(merged)
+                .map_err(|error| CliError::usage("VALIDATION_ERROR", error.to_string()))?;
+            normalize_and_validate_relation_type(&mut updated_rt).map_err(CliError::core)?;
+            if stored_rt.topology != updated_rt.topology
+                || stored_rt.direction != updated_rt.direction
+            {
+                let usage = service
+                    .get_relation_type_usage(&stored_rt.project_id, &id)
+                    .map_err(CliError::core)?;
+                if usage.relationships > 0 {
+                    return Err(CliError::core(CoreError::Validation(format!(
+                        "cannot modify topology or direction of relation type {id} while referenced by {} active relationship(s)",
+                        usage.relationships
+                    ))));
+                }
+            }
+            let existing = service
+                .list_relation_types(&stored_rt.project_id)
+                .map_err(CliError::core)?;
+            let candidate_name = normalize_relation_type_name(&updated_rt.name);
+            if existing.iter().any(|item| {
+                item.id != id
+                    && item.topology == updated_rt.topology
+                    && normalize_relation_type_name(&item.name) == candidate_name
+            }) {
+                return Err(CliError::core(CoreError::Validation(format!(
+                    "relation type '{}' already exists for topology '{}'",
+                    updated_rt.name,
+                    updated_rt.topology.as_str()
+                ))));
+            }
+            let preview_value = serde_json::to_value(&updated_rt).map_err(CliError::internal)?;
+            let state = json!({ "revision": expected_revision, "record": stored });
+            let etag = etag("relation-type.update", &id, &preview_value, &state);
+            if !flag(args, "--apply") {
+                return Ok(entity_preview(
+                    "relation-type",
+                    "relation-type.update",
+                    &id,
+                    &etag,
+                    false,
+                    diff_values(&stored, &preview_value),
+                ));
+            }
+            require_match(args, &etag)?;
+            let (saved, change_set_id) = service
+                .save_relation_type_from_cli_if_revision(updated_rt, expected_revision)
+                .map_err(CliError::core)?;
+            Ok(json!({
+                "status": "applied",
+                "operation": "relation-type.update",
+                "target": { "resource": "relation-type", "id": saved.id },
+                "changeSetId": change_set_id,
+                "record": saved,
+            }))
+        }
+        "delete" => {
+            ensure_allowed_options(
+                args,
+                &[
+                    "--data-dir",
+                    "--profile",
+                    "--project",
+                    "--id",
+                    "--output",
+                    "--apply",
+                    "--if-match",
+                    "--confirm-destructive",
+                ],
+            )?;
+            let expected_revision = service.data_revision().map_err(CliError::core)?;
+            let id = required_option(args, "--id")?;
+            let stored = service
+                .get_record(Resource::RelationType, &id)
+                .map_err(CliError::core)?
+                .ok_or_else(|| CliError::not_found("relation-type", &id))?;
+            let project_id = stored
+                .get("projectId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CliError::usage("INVALID_RECORD", "Record has no projectId"))?
+                .to_owned();
+            if let Some(requested_project) = option(args, "--project") {
+                if requested_project != project_id {
+                    return Err(CliError::usage(
+                        "INVALID_TARGET",
+                        "Relation type does not belong to the selected project",
+                    ));
+                }
+            }
+            let usage = service
+                .get_relation_type_usage(&project_id, &id)
+                .map_err(CliError::core)?;
+            if usage.relationships > 0 {
+                let relationship_ids = service
+                    .list_records(Resource::Relationship, &project_id)
+                    .map_err(CliError::core)?
+                    .into_iter()
+                    .filter(|record| {
+                        record.get("relationTypeId").and_then(Value::as_str) == Some(id.as_str())
+                    })
+                    .filter_map(|record| {
+                        record.get("id").and_then(Value::as_str).map(str::to_owned)
+                    })
+                    .collect::<Vec<_>>();
+                return Err(CliError::core(CoreError::RelationTypeInUse {
+                    id,
+                    relationships: usage.relationships,
+                    publication_plans: usage.publication_plans,
+                    relationship_ids,
+                }));
+            }
+            let mut warnings = vec!["Hard deletion cannot be undone".to_owned()];
+            if usage.publication_plans > 0 {
+                warnings.push(format!(
+                    "{} publication plan(s) reference this relation type and will fail PDF generation until updated",
+                    usage.publication_plans
+                ));
+            }
+            let delete_plan = json!({
+                "record": stored,
+                "dataRevision": expected_revision,
+                "usage": usage,
+            });
+            let etag = etag(
+                "relation-type.delete",
+                &id,
+                &json!({ "id": id }),
+                &delete_plan,
+            );
+            let confirmation = confirmation_token("relation-type.delete", &id, &etag);
+            if !flag(args, "--apply") {
+                let mut value = entity_preview(
+                    "relation-type",
+                    "relation-type.delete",
+                    &id,
+                    &etag,
+                    true,
+                    vec![json!({ "op": "remove", "path": "" })],
+                );
+                value["usage"] = json!(usage);
+                value["warnings"] = json!(warnings);
+                value["destructiveConfirmation"] = json!(confirmation);
+                return Ok(value);
+            }
+            require_match(args, &etag)?;
+            require_destructive(args, &confirmation)?;
+            let change_set_id = service
+                .delete_relation_type_from_cli_if_revision(&project_id, &id, expected_revision)
+                .map_err(CliError::core)?;
+            Ok(json!({
+                "status": "applied",
+                "operation": "relation-type.delete",
+                "target": { "resource": "relation-type", "id": id },
+                "changeSetId": change_set_id,
+            }))
+        }
+        _ => Err(CliError::usage(
+            "UNSUPPORTED_ACTION",
+            format!("Unsupported relation-type action {action}"),
+        )),
+    }
+}
+
 fn dispatch_entity(
     resource: Resource,
     action: &str,
@@ -760,6 +1251,10 @@ fn dispatch_entity(
             )?))
         }
         "get" => {
+            ensure_allowed_options(
+                args,
+                &["--data-dir", "--profile", "--project", "--id", "--output"],
+            )?;
             let id = required_option(args, "--id")?;
             service
                 .get_record(resource, &id)
@@ -792,6 +1287,26 @@ fn dispatch_entity(
             service
                 .validate_record(resource, &input)
                 .map_err(CliError::core)?;
+            if resource == Resource::Relationship {
+                let relation_types = service
+                    .list_relation_types(&project_id)
+                    .map_err(CliError::core)?
+                    .into_iter()
+                    .map(|item| (item.id.clone(), item))
+                    .collect::<BTreeMap<_, _>>();
+                let rt = input
+                    .get("relationTypeId")
+                    .and_then(Value::as_str)
+                    .and_then(|rt_id| relation_types.get(rt_id));
+                normalize_relationship_endpoints(&mut input, rt).map_err(CliError::core)?;
+                ensure_unique_relationship_preview(
+                    &service,
+                    &project_id,
+                    &input,
+                    None,
+                    &relation_types,
+                )?;
+            }
             let etag = etag(&operation, &target_id, &input, &current);
             let high_risk = resource == Resource::Relationship;
             let confirmation = high_risk.then(|| confirmation_token(&operation, &target_id, &etag));
@@ -823,12 +1338,16 @@ fn dispatch_entity(
                     expected_revision,
                 )
                 .map_err(CliError::core)?;
+            let stored_record = service
+                .get_record(resource, &target_id)
+                .map_err(CliError::core)?
+                .unwrap_or(input);
             Ok(json!({
                 "status": "applied",
                 "operation": operation,
                 "target": { "resource": resource_name, "id": target_id },
                 "changeSetId": change_set_id,
-                "record": input,
+                "record": stored_record,
             }))
         }
         "update" => {
@@ -852,6 +1371,26 @@ fn dispatch_entity(
             service
                 .validate_record(resource, &current)
                 .map_err(CliError::core)?;
+            if resource == Resource::Relationship {
+                let relation_types = service
+                    .list_relation_types(&project_id)
+                    .map_err(CliError::core)?
+                    .into_iter()
+                    .map(|item| (item.id.clone(), item))
+                    .collect::<BTreeMap<_, _>>();
+                let rt = current
+                    .get("relationTypeId")
+                    .and_then(Value::as_str)
+                    .and_then(|rt_id| relation_types.get(rt_id));
+                normalize_relationship_endpoints(&mut current, rt).map_err(CliError::core)?;
+                ensure_unique_relationship_preview(
+                    &service,
+                    &project_id,
+                    &current,
+                    Some(id.as_str()),
+                    &relation_types,
+                )?;
+            }
             let operation = format!("{resource_name}.update");
             let stored = service
                 .get_record(resource, &id)
@@ -888,12 +1427,16 @@ fn dispatch_entity(
                     expected_revision,
                 )
                 .map_err(CliError::core)?;
+            let stored_record = service
+                .get_record(resource, &id)
+                .map_err(CliError::core)?
+                .unwrap_or(current);
             Ok(json!({
                 "status": "applied",
                 "operation": operation,
                 "target": { "resource": resource_name, "id": id },
                 "changeSetId": change_set_id,
-                "record": current,
+                "record": stored_record,
             }))
         }
         "delete" | "remove" => {
@@ -1643,6 +2186,54 @@ fn read_conflict_resolutions(args: &[String]) -> CliResult<Vec<ConflictResolutio
     })
 }
 
+fn ensure_allowed_options(args: &[String], allowed: &[&str]) -> CliResult<()> {
+    for argument in args.iter().filter(|argument| argument.starts_with("--")) {
+        if !allowed.contains(&argument.as_str()) {
+            return Err(CliError::usage(
+                "UNKNOWN_OPTION",
+                format!("Unknown option {argument}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_unique_relationship_preview(
+    service: &ApplicationService,
+    project_id: &str,
+    candidate: &Value,
+    exclude_id: Option<&str>,
+    relation_types: &BTreeMap<String, RelationType>,
+) -> CliResult<()> {
+    let candidate_rt = candidate
+        .get("relationTypeId")
+        .and_then(Value::as_str)
+        .and_then(|id| relation_types.get(id));
+    let candidate_key =
+        relationship_identity_key(candidate, candidate_rt).map_err(CliError::core)?;
+    for existing in service
+        .list_records(Resource::Relationship, project_id)
+        .map_err(CliError::core)?
+    {
+        if exclude_id.is_some_and(|id| existing.get("id").and_then(Value::as_str) == Some(id)) {
+            continue;
+        }
+        let existing_rt = existing
+            .get("relationTypeId")
+            .and_then(Value::as_str)
+            .and_then(|id| relation_types.get(id));
+        if let Ok(existing_key) = relationship_identity_key(&existing, existing_rt) {
+            if existing_key == candidate_key {
+                return Err(CliError::core(CoreError::Validation(
+                    "duplicate relationship already exists for this pair and relation type"
+                        .to_owned(),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn required_option(args: &[String], key: &str) -> CliResult<String> {
     option(args, key)
         .ok_or_else(|| CliError::usage("MISSING_OPTION", format!("Missing required option {key}")))
@@ -1685,7 +2276,7 @@ fn print_help() {
         "Branchloom CLI {CLI_VERSION}\n\n\
 Usage:\n  branchloom <resource> <action> [options]\n  branchloom doctor [--output json]\n\n\
 Resources:\n  project\n\n\
-  person, organization, career, title, relationship, event,\n\
+  person, organization, career, title, relation-type, relationship, event,\n\
   place, source, citation, attachment\n\
   github\n  batch run\n\n\
 Write protocol:\n  Writes preview by default. Apply the exact preview with:\n  --apply --if-match <etag>\n\n\
@@ -1727,6 +2318,24 @@ impl CliError {
                 code: "SYNC_CONFLICT",
                 message,
                 details: Value::Null,
+                exit_code: 4,
+            },
+            CoreError::RelationTypeInUse {
+                id,
+                relationships,
+                publication_plans,
+                relationship_ids,
+            } => Self {
+                code: "RELATION_TYPE_IN_USE",
+                message: format!(
+                    "Relation type {id} is referenced by {relationships} active relationship(s)"
+                ),
+                details: json!({
+                    "id": id,
+                    "relationships": relationships,
+                    "publicationPlans": publication_plans,
+                    "relationshipIds": relationship_ids,
+                }),
                 exit_code: 4,
             },
             CoreError::NotFound { entity, id } => Self {

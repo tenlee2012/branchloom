@@ -11,6 +11,8 @@ export interface FamilyGraphTraversalOptions {
   generationsUp: number
   generationsDown: number
   collapsedPersonIds: ReadonlySet<UUID>
+  /** Include association edges connecting already-visible people (default true). */
+  includeAssociations?: boolean
   maxNodes?: number
   maxEdges?: number
 }
@@ -103,19 +105,25 @@ export function traverseFamilyGraph(
   const childrenByParent = new Map<UUID, Relationship[]>()
   const partnersByPerson = new Map<UUID, Relationship[]>()
   const relationshipsByPerson = new Map<UUID, Relationship[]>()
+  const includeAssociations = options.includeAssociations !== false
   for (const relationship of relationshipsSource) {
     if (relationship.projectId !== options.projectId
       || !people.has(relationship.fromPersonId)
       || !people.has(relationship.toPersonId)) continue
+    if (relationship.category === 'association' && !includeAssociations) continue
     relationships.set(relationship.id, relationship)
     append(relationshipsByPerson, relationship.fromPersonId, relationship)
-    append(relationshipsByPerson, relationship.toPersonId, relationship)
+    if (relationship.toPersonId !== relationship.fromPersonId) {
+      append(relationshipsByPerson, relationship.toPersonId, relationship)
+    }
     if (relationship.category === 'parent') {
       append(parentsByChild, relationship.toPersonId, relationship)
       append(childrenByParent, relationship.fromPersonId, relationship)
-    } else {
+    } else if (relationship.category === 'partner') {
       append(partnersByPerson, relationship.fromPersonId, relationship)
-      append(partnersByPerson, relationship.toPersonId, relationship)
+      if (relationship.toPersonId !== relationship.fromPersonId) {
+        append(partnersByPerson, relationship.toPersonId, relationship)
+      }
     }
   }
   for (const map of [parentsByChild, childrenByParent, partnersByPerson, relationshipsByPerson]) {

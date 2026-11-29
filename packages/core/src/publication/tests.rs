@@ -4,19 +4,23 @@ use crate::{
     core::project::NewProject,
     project_format::{ProjectTree, PROJECT_COLLECTIONS},
 };
-use plan::{Appendix, Chapter, Chart, Format, Illustration, Paper, Scope, ScopeMode};
+use plan::{
+    Appendix, AssociationDisplay, AssociationMode, Chapter, Chart, ChartLayout, ColorMode, Format,
+    Illustration, Paper, Scope, ScopeMode,
+};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 fn id(number: usize) -> String {
     Uuid::from_u128(number as u128 + 1).to_string()
 }
 fn plan(format: Format) -> PublicationPlan {
     PublicationPlan {id:id(900_001),name:"测试编印方案".into(),format,title:"林氏测试族谱".into(),subtitle:"虚构资料 · 排版验收".into(),editor:"测试编修组".into(),edition:"校对本".into(),date:"2026 年秋".into(),preface:"本谱全部使用虚构人物。编印校对：简繁汉字、标点（括号）、《书名》、English 2026。\n资料中的不确定日期与关系按原貌保留。".into(),
-        scope:Scope{mode:ScopeMode::All,roots:vec![],generations:None,start_generation:1,partners:true,parent_types:vec!["biological".into(),"adoptive".into(),"step".into(),"guardian".into()],exclude:vec![]},
+        scope:Scope{mode:ScopeMode::All,roots:vec![],generations:None,start_generation:1,partners:true,parent_types:vec!["biological".into(),"adoptive".into(),"step".into(),"guardian".into()],association_mode:AssociationMode::None,custom_relation_type_ids:vec![],exclude:vec![]},
         chapters:vec![Chapter::Cover,Chapter::Preface,Chapter::Contents,Chapter::Tree,Chapter::Biographies,Chapter::Events,Chapter::Sources,Chapter::Appendices,Chapter::Index],
         fields:["names","status","dates","places","biography","relationships","careers","titles","photos","citations"].into_iter().map(String::from).collect(),
         paper:Paper{width_mm:210.0,height_mm:297.0,margin_mm:18.0,gutter_mm:8.0,font_size:if format==Format::Traditional{14.0}else{12.0},duplex:true},
-        chart:Chart{tiled:true,font_size:10.0,overlap_mm:5.0},cover_attachment_id:None,images:vec![],appendices:vec![],
+        chart:Chart{tiled:true,font_size:10.0,overlap_mm:5.0,layout:ChartLayout::Generations,association_display:AssociationDisplay::LinesAndCards,association_line_type_ids:vec![],color_mode:ColorMode::Grayscale,show_edge_labels:true},cover_attachment_id:None,images:vec![],appendices:vec![],
     }
 }
 
@@ -672,10 +676,14 @@ fn plans_survive_upgrade_archive_roundtrip_and_revision_conflicts() {
     );
     drop(service);
     let connection = rusqlite::Connection::open(&path).unwrap();
+    connection.execute("DROP TABLE relation_types", []).unwrap();
     connection.pragma_update(None, "user_version", 5).unwrap();
     drop(connection);
     let service = ApplicationService::open(&path).unwrap();
-    assert_eq!(service.schema_version().unwrap(), 6);
+    assert_eq!(
+        service.schema_version().unwrap(),
+        crate::application::SCHEMA_VERSION
+    );
     assert_eq!(
         service
             .get_project(&project_id)
@@ -832,5 +840,1143 @@ fn ten_thousand_people_complete_books_media_and_tiled_chart() {
             )
             .unwrap();
         }
+    }
+}
+
+fn empty_project_data(project_id: &str) -> ProjectData {
+    let mut collections: BTreeMap<String, Vec<Value>> = PROJECT_COLLECTIONS
+        .iter()
+        .map(|(name, _, _)| (name.to_string(), vec![]))
+        .collect();
+    collections.entry("relationTypes".to_string()).or_default();
+    ProjectData {
+        project: json!({
+            "id": project_id,
+            "name": "关系网络测试项目",
+            "description": "仅包含虚构资料",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "backupSchedule": "off"
+        }),
+        collections,
+    }
+}
+
+fn add_person(data: &mut ProjectData, project_id: &str, pid: &str, display_name: &str) {
+    data.collections.get_mut("people").unwrap().push(json!({
+        "id": pid,
+        "projectId": project_id,
+        "names": [{"value": display_name, "type": "personal", "primary": true}],
+        "sex": "unknown",
+        "status": "unknown",
+        "biography": format!("{display_name}（虚构人物，用于第二阶段编印测试）。"),
+        "notes": "",
+        "updatedAt": "2026-01-01T00:00:00Z"
+    }));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_relation_type(
+    data: &mut ProjectData,
+    project_id: &str,
+    rt_id: &str,
+    topology: &str,
+    name: &str,
+    direction: &str,
+    from_role: &str,
+    to_role: &str,
+    line_style: &str,
+    color_token: &str,
+    sort_order: i32,
+) {
+    data.collections
+        .entry("relationTypes".to_string())
+        .or_default()
+        .push(json!({
+            "id": rt_id,
+            "projectId": project_id,
+            "topology": topology,
+            "name": name,
+            "direction": direction,
+            "fromRole": from_role,
+            "toRole": to_role,
+            "lineStyle": line_style,
+            "colorToken": color_token,
+            "description": "",
+            "sortOrder": sort_order,
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z"
+        }));
+}
+
+fn dionysus_fixture() -> (ProjectData, BTreeMap<&'static str, String>) {
+    let project_id = id(700_000);
+    let mut data = empty_project_data(&project_id);
+    let mut ids = BTreeMap::new();
+    for (idx, (key, label)) in [
+        ("zeus", "宙斯"),
+        ("hera", "赫拉"),
+        ("semele", "塞墨勒"),
+        ("persephone", "珀耳塞福涅"),
+        ("dionysus", "狄俄尼索斯"),
+        ("cadmus", "卡德摩斯"),
+        ("agave", "阿高厄"),
+        ("pentheus", "彭透斯"),
+        ("silenus", "西勒诺斯"),
+        ("maenads", "迈那得斯"),
+        ("outsider", "范围外秘密证人"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pid = id(700_100 + idx);
+        add_person(&mut data, &project_id, &pid, label);
+        ids.insert(key, pid);
+    }
+
+    // Custom RelationTypes across parent, partner, and association topologies
+    let rt_rebirth = id(700_201);
+    let rt_mentor = id(700_202);
+    let rt_devotee = id(700_203);
+    let rt_rival = id(700_204);
+    let rt_avatar = id(700_205);
+    add_relation_type(
+        &mut data,
+        &project_id,
+        &rt_rebirth,
+        "parent",
+        "二次孕育",
+        "directed",
+        "孕育者",
+        "复生子",
+        "long_dashed",
+        "purple",
+        5,
+    );
+    add_relation_type(
+        &mut data,
+        &project_id,
+        &rt_mentor,
+        "association",
+        "师徒",
+        "directed",
+        "师父",
+        "徒弟",
+        "dash_dot",
+        "amber",
+        10,
+    );
+    add_relation_type(
+        &mut data,
+        &project_id,
+        &rt_devotee,
+        "association",
+        "信徒",
+        "directed",
+        "神祇",
+        "信徒",
+        "dotted",
+        "blue",
+        20,
+    );
+    add_relation_type(
+        &mut data,
+        &project_id,
+        &rt_rival,
+        "association",
+        "宿敌",
+        "symmetric",
+        "",
+        "",
+        "short_dashed",
+        "red",
+        30,
+    );
+    add_relation_type(
+        &mut data,
+        &project_id,
+        &rt_avatar,
+        "association",
+        "化身",
+        "directed",
+        "本体",
+        "化身",
+        "solid",
+        "teal",
+        40,
+    );
+    ids.insert("rt_rebirth", rt_rebirth.clone());
+    ids.insert("rt_mentor", rt_mentor.clone());
+    ids.insert("rt_devotee", rt_devotee.clone());
+    ids.insert("rt_rival", rt_rival.clone());
+    ids.insert("rt_avatar", rt_avatar.clone());
+
+    let src_bacchae = id(700_301);
+    let src_orphic = id(700_302);
+    data.collections.get_mut("sources").unwrap().extend([
+        json!({"id": src_bacchae, "projectId": project_id, "title": "酒神的伴侣", "type": "book", "author": "欧里庇得斯", "notes": "虚构引用测试"}),
+        json!({"id": src_orphic, "projectId": project_id, "title": "俄耳甫斯残篇", "type": "book", "author": "佚名", "notes": "异说来源测试"}),
+    ]);
+
+    let rel_mentor_id = id(700_420);
+    let rel_rival_id = id(700_422);
+    data.collections.get_mut("relationships").unwrap().extend([
+        // Multi-partner Zeus (Hera, Semele, Persephone) + sibling/partner cycle
+        json!({"id": id(700_401), "projectId": project_id, "category": "partner", "type": "married", "fromPersonId": ids["zeus"], "toPersonId": ids["hera"], "sourceIds": []}),
+        json!({"id": id(700_402), "projectId": project_id, "category": "partner", "type": "partner", "fromPersonId": ids["zeus"], "toPersonId": ids["semele"], "sourceIds": []}),
+        json!({"id": id(700_403), "projectId": project_id, "category": "partner", "type": "partner", "fromPersonId": ids["zeus"], "toPersonId": ids["persephone"], "certainty": "legendary", "tradition": "俄耳甫斯教传统", "sourceIds": [&src_orphic]}),
+        // Custom parent & biological parent + legendary/disputed traditions
+        json!({"id": id(700_404), "projectId": project_id, "category": "parent", "type": "custom", "relationTypeId": &rt_rebirth, "fromPersonId": ids["zeus"], "toPersonId": ids["dionysus"], "certainty": "legendary", "tradition": "古希腊狄俄尼索斯神话", "sourceIds": []}),
+        json!({"id": id(700_405), "projectId": project_id, "category": "parent", "type": "biological", "fromPersonId": ids["semele"], "toPersonId": ids["dionysus"], "sourceIds": []}),
+        json!({"id": id(700_406), "projectId": project_id, "category": "parent", "type": "biological", "fromPersonId": ids["persephone"], "toPersonId": ids["dionysus"], "certainty": "legendary", "tradition": "俄耳甫斯教传统", "sourceIds": [&src_orphic]}),
+        // Theban royal line (Cadmus -> Semele & Agave -> Pentheus)
+        json!({"id": id(700_407), "projectId": project_id, "category": "parent", "type": "biological", "fromPersonId": ids["cadmus"], "toPersonId": ids["semele"], "sourceIds": []}),
+        json!({"id": id(700_408), "projectId": project_id, "category": "parent", "type": "biological", "fromPersonId": ids["cadmus"], "toPersonId": ids["agave"], "sourceIds": []}),
+        json!({"id": id(700_409), "projectId": project_id, "category": "parent", "type": "biological", "fromPersonId": ids["agave"], "toPersonId": ids["pentheus"], "sourceIds": []}),
+        // Kinship cycle: Zeus <-> Hera parent edge creating cycle/conflict
+        json!({"id": id(700_410), "projectId": project_id, "category": "parent", "type": "biological", "fromPersonId": ids["zeus"], "toPersonId": ids["persephone"], "sourceIds": []}),
+        // Directed associations (mentor Silenus -> Dionysus, devotee Dionysus -> Maenads)
+        json!({"id": &rel_mentor_id, "projectId": project_id, "category": "association", "type": "custom", "relationTypeId": &rt_mentor, "fromPersonId": ids["silenus"], "toPersonId": ids["dionysus"], "certainty": "legendary", "tradition": "欧里庇得斯《酒神的伴侣》", "sourceIds": [&src_bacchae]}),
+        json!({"id": id(700_421), "projectId": project_id, "category": "association", "type": "custom", "relationTypeId": &rt_devotee, "fromPersonId": ids["dionysus"], "toPersonId": ids["maenads"], "sourceIds": []}),
+        // Symmetric rival between cousins Dionysus & Pentheus (plus a second kin/assoc coexistence)
+        json!({"id": &rel_rival_id, "projectId": project_id, "category": "association", "type": "custom", "relationTypeId": &rt_rival, "fromPersonId": ids["dionysus"], "toPersonId": ids["pentheus"], "certainty": "disputed", "tradition": "底比斯城邦悲剧", "sourceIds": []}),
+        // Self-loop association (avatar)
+        json!({"id": id(700_423), "projectId": project_id, "category": "association", "type": "custom", "relationTypeId": &rt_avatar, "fromPersonId": ids["dionysus"], "toPersonId": ids["dionysus"], "sourceIds": []}),
+        // Association to an out-of-scope person (when excluded)
+        json!({"id": id(700_424), "projectId": project_id, "category": "association", "type": "custom", "relationTypeId": &rt_devotee, "fromPersonId": ids["dionysus"], "toPersonId": ids["outsider"], "sourceIds": []}),
+    ]);
+
+    // Citation attached directly to an association relationship
+    data.collections.get_mut("citations").unwrap().push(json!({
+        "id": id(700_501),
+        "projectId": project_id,
+        "sourceId": &src_bacchae,
+        "targetType": "relationship",
+        "targetId": &rel_rival_id,
+        "locator": "第 450-510 行",
+        "excerpt": "狄俄尼索斯与彭透斯正面冲突。",
+        "notes": ""
+    }));
+
+    (data, ids)
+}
+
+#[test]
+fn legacy_1_1_0_plan_deserializes_with_defaults_and_rejects_invalid_relation_type_ids() {
+    let legacy_json = json!({
+        "id": id(900_001),
+        "name": "旧版 1.1.0 方案",
+        "format": "traditional",
+        "title": "旧版族谱",
+        "subtitle": "",
+        "editor": "",
+        "edition": "",
+        "date": "",
+        "preface": "",
+        "scope": {
+            "mode": "all",
+            "roots": [],
+            "generations": null,
+            "startGeneration": 1,
+            "partners": true,
+            "parentTypes": ["biological", "adoptive", "step", "guardian"],
+            "exclude": []
+        },
+        "chapters": ["tree", "biographies"],
+        "fields": ["names", "relationships"],
+        "paper": {
+            "widthMm": 210.0,
+            "heightMm": 297.0,
+            "marginMm": 18.0,
+            "gutterMm": 8.0,
+            "fontSize": 14.0,
+            "duplex": true
+        },
+        "chart": {
+            "tiled": true,
+            "fontSize": 10.0,
+            "overlapMm": 5.0
+        },
+        "coverAttachmentId": null,
+        "images": [],
+        "appendices": []
+    });
+    let mut parsed: PublicationPlan = serde_json::from_value(legacy_json).unwrap();
+    parsed.validate().unwrap();
+    assert_eq!(parsed.scope.association_mode, AssociationMode::None);
+    assert!(parsed.scope.custom_relation_type_ids.is_empty());
+    assert_eq!(parsed.chart.layout, ChartLayout::Generations);
+    assert_eq!(
+        parsed.chart.association_display,
+        AssociationDisplay::LinesAndCards
+    );
+    assert!(parsed.chart.association_line_type_ids.is_empty());
+    assert_eq!(parsed.chart.color_mode, ColorMode::Grayscale);
+    assert!(parsed.chart.show_edge_labels);
+
+    // Format::Chart falls back biographiesOnly -> cardsOnly
+    parsed.format = Format::Chart;
+    parsed.chart.association_display = AssociationDisplay::BiographiesOnly;
+    assert_eq!(
+        parsed.effective_association_display(),
+        AssociationDisplay::CardsOnly
+    );
+
+    // Missing relationTypeId in plan fails explicitly during selection
+    let (data, _) = dionysus_fixture();
+    parsed.scope.custom_relation_type_ids = vec![id(999_999)];
+    let err = selection::select(&data, &parsed)
+        .err()
+        .expect("invalid relationTypeId should fail");
+    assert!(err.to_string().contains("自定义关系类型已不存在"));
+}
+
+#[test]
+fn association_selection_isolates_branches_and_handles_one_hop_before_exclude() {
+    let project_id = id(710_000);
+    let mut data = empty_project_data(&project_id);
+    for (idx, label) in [
+        "甲祖",
+        "甲子",
+        "乙祖",
+        "乙子",
+        "单支客卿",
+        "跨支名士",
+        "孤立游侠一",
+        "孤立游侠二",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        add_person(&mut data, &project_id, &id(710_001 + idx), label);
+    }
+    let rt_assoc = id(710_100);
+    let rt_custom_parent = id(710_101);
+    add_relation_type(
+        &mut data,
+        &project_id,
+        &rt_assoc,
+        "association",
+        "师徒",
+        "directed",
+        "师父",
+        "徒弟",
+        "dash_dot",
+        "amber",
+        1,
+    );
+    add_relation_type(
+        &mut data,
+        &project_id,
+        &rt_custom_parent,
+        "parent",
+        "兼祧",
+        "directed",
+        "兼祧父",
+        "兼祧子",
+        "long_dashed",
+        "blue",
+        2,
+    );
+    data.collections.get_mut("relationships").unwrap().extend([
+        // Branch 1: 710_001 -> 710_002 (custom parent)
+        json!({"id": id(710_201), "projectId": project_id, "category": "parent", "type": "custom", "relationTypeId": &rt_custom_parent, "fromPersonId": id(710_001), "toPersonId": id(710_002), "sourceIds": []}),
+        // Branch 2: 710_003 -> 710_004 (biological parent)
+        json!({"id": id(710_202), "projectId": project_id, "category": "parent", "type": "biological", "fromPersonId": id(710_003), "toPersonId": id(710_004), "sourceIds": []}),
+        // Association linking Branch 1 and Branch 2 directly (must NOT merge branches!)
+        json!({"id": id(710_203), "projectId": project_id, "category": "association", "type": "custom", "relationTypeId": &rt_assoc, "fromPersonId": id(710_002), "toPersonId": id(710_004), "sourceIds": []}),
+        // Single-branch association-only node (710_005 -> 710_002)
+        json!({"id": id(710_204), "projectId": project_id, "category": "association", "type": "custom", "relationTypeId": &rt_assoc, "fromPersonId": id(710_005), "toPersonId": id(710_002), "sourceIds": []}),
+        // Cross-branch association-only node (710_006 -> 710_002 and 710_004)
+        json!({"id": id(710_205), "projectId": project_id, "category": "association", "type": "custom", "relationTypeId": &rt_assoc, "fromPersonId": id(710_006), "toPersonId": id(710_002), "sourceIds": []}),
+        json!({"id": id(710_206), "projectId": project_id, "category": "association", "type": "custom", "relationTypeId": &rt_assoc, "fromPersonId": id(710_006), "toPersonId": id(710_004), "sourceIds": []}),
+        // Pure isolated association pair (710_007 <-> 710_008)
+        json!({"id": id(710_207), "projectId": project_id, "category": "association", "type": "custom", "relationTypeId": &rt_assoc, "fromPersonId": id(710_007), "toPersonId": id(710_008), "sourceIds": []}),
+    ]);
+
+    // 1. associationMode = none -> zero association edges
+    let mut p = plan(Format::Chart);
+    p.scope.parent_types.push("custom".into());
+    p.scope.association_mode = AssociationMode::None;
+    let sel_none = selection::select(&data, &p).unwrap();
+    assert!(sel_none
+        .relationships
+        .iter()
+        .all(|r| r["category"] != "association"));
+
+    // 2. associationMode = withinSelected (All) -> branches stay isolated, cross-branch/isolated go to trailing section
+    p.scope.association_mode = AssociationMode::WithinSelected;
+    let sel_all = selection::select(&data, &p).unwrap();
+    let entry = |n: usize| {
+        sel_all
+            .entries
+            .iter()
+            .find(|e| e.id == id(n))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(entry(710_001).branch, entry(710_002).branch);
+    assert_eq!(entry(710_003).branch, entry(710_004).branch);
+    assert_ne!(
+        entry(710_001).branch,
+        entry(710_003).branch,
+        "associations must never merge separate kin branches"
+    );
+    // Custom parent type participates in generation computation
+    assert_eq!(entry(710_001).generation, Some(1));
+    assert_eq!(entry(710_002).generation, Some(2));
+    // Single-branch association node joins that kin branch with generation: None
+    assert_eq!(entry(710_005).branch, entry(710_001).branch);
+    assert_eq!(entry(710_005).generation, None);
+    // Cross-branch & isolated association nodes go into trailing association_branch
+    let assoc_branch = sel_all
+        .association_branch
+        .expect("trailing association section expected");
+    assert_eq!(entry(710_006).branch, assoc_branch);
+    assert_eq!(entry(710_007).branch, assoc_branch);
+    assert_eq!(entry(710_008).branch, assoc_branch);
+    assert!(sel_all
+        .issues
+        .iter()
+        .any(|i| i.target_id == id(710_005) && i.code == "association-no-generation"));
+
+    // 3. associationMode = oneHop expands 1 hop before applying exclude
+    p.scope.mode = ScopeMode::Descendants;
+    p.scope.roots = vec![id(710_001)];
+    p.scope.generations = Some(2);
+    p.scope.association_mode = AssociationMode::OneHop;
+    let sel_hop = selection::select(&data, &p).unwrap();
+    let hop_ids: BTreeSet<_> = sel_hop.entries.iter().map(|e| e.id.clone()).collect();
+    assert!(hop_ids.contains(&id(710_001)));
+    assert!(hop_ids.contains(&id(710_002)));
+    assert!(hop_ids.contains(&id(710_004)));
+    assert!(hop_ids.contains(&id(710_005)));
+    assert!(hop_ids.contains(&id(710_006)));
+    assert!(!hop_ids.contains(&id(710_007)));
+    p.scope.exclude = vec![id(710_005)];
+    let sel_excluded = selection::select(&data, &p).unwrap();
+    assert!(sel_excluded.entries.iter().all(|e| e.id != id(710_005)));
+}
+
+#[test]
+fn generations_chart_splits_more_than_six_undated_people_into_multi_column_grid() {
+    use layout::Draw;
+    let project_id = id(720_000);
+    let mut data = empty_project_data(&project_id);
+    add_person(&mut data, &project_id, &id(720_001), "宗主");
+    add_person(&mut data, &project_id, &id(720_002), "嫡子");
+    let rt_follower = id(720_100);
+    add_relation_type(
+        &mut data,
+        &project_id,
+        &rt_follower,
+        "association",
+        "门客",
+        "directed",
+        "东家",
+        "门客",
+        "dotted",
+        "teal",
+        1,
+    );
+    data.collections
+        .get_mut("relationships")
+        .unwrap()
+        .push(json!({
+            "id": id(720_200),
+            "projectId": project_id,
+            "category": "parent",
+            "type": "biological",
+            "fromPersonId": id(720_001),
+            "toPersonId": id(720_002),
+            "sourceIds": []
+        }));
+    for i in 0..9 {
+        let pid = id(720_010 + i);
+        add_person(&mut data, &project_id, &pid, &format!("门客{i}"));
+        data.collections
+            .get_mut("relationships")
+            .unwrap()
+            .push(json!({
+                "id": id(720_210 + i),
+                "projectId": project_id,
+                "category": "association",
+                "type": "custom",
+                "relationTypeId": &rt_follower,
+                "fromPersonId": id(720_001),
+                "toPersonId": pid,
+                "sourceIds": []
+            }));
+    }
+
+    let mut p = plan(Format::Chart);
+    p.scope.association_mode = AssociationMode::WithinSelected;
+    p.chart.layout = ChartLayout::Generations;
+    p.chart.tiled = false;
+
+    let selection = selection::select(&data, &p).unwrap();
+    let font = typography::Typography::new().unwrap();
+    let refs = BTreeMap::new();
+    let mut book = layout::Layout::new(&p, &font, &refs);
+    book.chapter(Chapter::Tree);
+    charts::draw(&mut book, &selection, &job(), true).unwrap();
+
+    let mut card_xs = BTreeSet::new();
+    let mut texts = String::new();
+    for sheet in &book.pages {
+        for op in &sheet.ops {
+            match op {
+                Draw::Rect { x, .. } => {
+                    card_xs.insert(x.round() as i32);
+                }
+                Draw::Text { text, .. } => texts.push_str(text),
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        texts.contains("世代未定／关联人物"),
+        "expected multi-column undated section label"
+    );
+    assert!(
+        card_xs.len() >= 3,
+        "9 undated people should span multiple columns, got {} columns",
+        card_xs.len()
+    );
+}
+
+#[test]
+fn multi_edge_channel_separation_curves_arrows_edge_labels_and_dynamic_legend() {
+    use layout::{DashPattern, Draw};
+    let project_id = id(730_000);
+    let mut data = empty_project_data(&project_id);
+    for (idx, label) in ["甲一", "乙一", "乙二", "丙一"].into_iter().enumerate() {
+        add_person(&mut data, &project_id, &id(730_001 + idx), label);
+    }
+    let rt_rival = id(730_101);
+    let rt_mentor = id(730_102);
+    let rt_card_only = id(730_103);
+    add_relation_type(
+        &mut data,
+        &project_id,
+        &rt_rival,
+        "association",
+        "宿敌",
+        "symmetric",
+        "",
+        "",
+        "dash_dot",
+        "red",
+        10,
+    );
+    add_relation_type(
+        &mut data,
+        &project_id,
+        &rt_mentor,
+        "association",
+        "师徒",
+        "directed",
+        "师父",
+        "徒弟",
+        "long_dashed",
+        "blue",
+        20,
+    );
+    add_relation_type(
+        &mut data,
+        &project_id,
+        &rt_card_only,
+        "association",
+        "密友",
+        "symmetric",
+        "",
+        "",
+        "dotted",
+        "green",
+        30,
+    );
+    data.collections.get_mut("relationships").unwrap().extend([
+        // Same pair (甲一 -> 乙一) has 3 simultaneous edges: parent + partner + association
+        json!({"id": id(730_201), "projectId": project_id, "category": "parent", "type": "biological", "fromPersonId": id(730_001), "toPersonId": id(730_002), "sourceIds": []}),
+        json!({"id": id(730_202), "projectId": project_id, "category": "partner", "type": "married", "fromPersonId": id(730_001), "toPersonId": id(730_002), "sourceIds": []}),
+        json!({"id": id(730_203), "projectId": project_id, "category": "association", "type": "custom", "relationTypeId": &rt_rival, "fromPersonId": id(730_001), "toPersonId": id(730_002), "sourceIds": []}),
+        // Same column (乙一, 乙二 both gen 2): directed association must use Draw::Curve + Draw::ArrowHead
+        json!({"id": id(730_204), "projectId": project_id, "category": "parent", "type": "biological", "fromPersonId": id(730_001), "toPersonId": id(730_003), "sourceIds": []}),
+        json!({"id": id(730_205), "projectId": project_id, "category": "association", "type": "custom", "relationTypeId": &rt_mentor, "fromPersonId": id(730_002), "toPersonId": id(730_003), "sourceIds": []}),
+        // Self-loop on 甲一
+        json!({"id": id(730_206), "projectId": project_id, "category": "association", "type": "custom", "relationTypeId": &rt_mentor, "fromPersonId": id(730_001), "toPersonId": id(730_001), "sourceIds": []}),
+        // Card-only association (excluded from associationLineTypeIds)
+        json!({"id": id(730_207), "projectId": project_id, "category": "association", "type": "custom", "relationTypeId": &rt_card_only, "fromPersonId": id(730_002), "toPersonId": id(730_004), "sourceIds": []}),
+        json!({"id": id(730_208), "projectId": project_id, "category": "parent", "type": "biological", "fromPersonId": id(730_002), "toPersonId": id(730_004), "sourceIds": []}),
+    ]);
+
+    let mut p = plan(Format::Chart);
+    p.scope.association_mode = AssociationMode::WithinSelected;
+    p.chart.tiled = false;
+    p.chart.association_display = AssociationDisplay::LinesAndCards;
+    p.chart.association_line_type_ids = vec![rt_rival.clone(), rt_mentor.clone()];
+    p.chart.color_mode = ColorMode::Color;
+    p.chart.show_edge_labels = true;
+
+    let selection = selection::select(&data, &p).unwrap();
+    let font = typography::Typography::new().unwrap();
+    let refs = BTreeMap::new();
+    let mut book = layout::Layout::new(&p, &font, &refs);
+    book.chapter(Chapter::Tree);
+    charts::draw(&mut book, &selection, &job(), true).unwrap();
+
+    let ops = &book.pages[0].ops;
+    let mut vertical_xs: Vec<f32> = Vec::new();
+    let mut curve_count = 0usize;
+    let mut arrow_count = 0usize;
+    let mut dash_dot_found = false;
+    let mut card_rects: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut label_rects: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut texts = String::new();
+    let mut in_clip = false;
+    for op in ops {
+        match op {
+            Draw::ClipStart { .. } => in_clip = true,
+            Draw::ClipEnd => in_clip = false,
+            Draw::Line {
+                x,
+                y,
+                to_x,
+                to_y,
+                dash,
+                ..
+            } => {
+                if *dash == DashPattern::DashDot {
+                    dash_dot_found = true;
+                }
+                if in_clip && (x - to_x).abs() < 0.01 && (y - to_y).abs() > 0.5 {
+                    vertical_xs.push(*x);
+                }
+            }
+            Draw::Curve { .. } => curve_count += 1,
+            Draw::ArrowHead { length, width, .. } => {
+                assert!((*length - 5.0).abs() < 0.01);
+                assert!((*width - 3.2).abs() < 0.01);
+                arrow_count += 1;
+            }
+            Draw::Rect {
+                x,
+                y,
+                width,
+                height,
+            } => card_rects.push((*x, *y, *width, *height)),
+            Draw::FillRect {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => label_rects.push((*x, *y, *width, *height)),
+            Draw::Text { text, .. } => texts.push_str(text),
+            _ => {}
+        }
+    }
+    assert!(dash_dot_found, "DashDot pattern must be emitted for 宿敌");
+    assert!(
+        curve_count >= 2,
+        "same-column edge and self-loop must emit Draw::Curve, got {curve_count}"
+    );
+    assert!(
+        arrow_count >= 2,
+        "directed association & self-loop & legend must emit arrowheads, got {arrow_count}"
+    );
+    // Check channel separation across distinct vertical stems in the first gap
+    vertical_xs.sort_by(f32::total_cmp);
+    let mut distinct_channels: Vec<f32> = Vec::new();
+    for vx in vertical_xs {
+        if distinct_channels
+            .last()
+            .is_none_or(|prev| (vx - prev).abs() > 2.9)
+        {
+            distinct_channels.push(vx);
+        }
+    }
+    assert!(
+        distinct_channels.len() >= 2,
+        "multi-edges between the same pair must separate into distinct channels >=3pt apart"
+    );
+    // Verify placed edge labels do not collide with any node card
+    for &(lx, ly, lw, lh) in &label_rects {
+        for &(cx, cy, cw, ch) in &card_rects {
+            let overlap = lx < cx + cw && lx + lw > cx && ly < cy + ch && ly + lh > cy;
+            assert!(!overlap, "edge label must not overlap person cards");
+        }
+    }
+    // Dynamic legend lists card-only relation type under 仅列于人物卡片
+    assert!(texts.contains("仅列于人物卡片：密友"));
+    assert!(texts.contains("宿敌"));
+    assert!(texts.contains("师徒"));
+
+    // Verify full PDF generation succeeds and is valid PDF 2.0
+    let (bytes, report) = render::generate(&data, &p, &BTreeMap::new(), &job()).unwrap();
+    assert_eq!(inspect_pdf(bytes).unwrap().pages().len(), report.pages);
+}
+
+#[test]
+fn dionysus_network_chart_and_books_verify_determinism_colors_and_biography_sections() {
+    use layout::Draw;
+    let (data, ids) = dionysus_fixture();
+
+    // 1. Network chart (untiled & tiled, grayscale & color) determinism & color checks
+    for tiled in [false, true] {
+        for color_mode in [ColorMode::Grayscale, ColorMode::Color] {
+            let mut p = plan(Format::Chart);
+            p.scope.parent_types.push("custom".into());
+            p.scope.association_mode = AssociationMode::WithinSelected;
+            p.scope.exclude = vec![ids["outsider"].clone()];
+            p.chart.layout = ChartLayout::Network;
+            p.chart.tiled = tiled;
+            p.chart.color_mode = color_mode;
+            p.chart.association_display = AssociationDisplay::LinesAndCards;
+
+            let (bytes1, report1) = render::generate(&data, &p, &BTreeMap::new(), &job()).unwrap();
+            let (bytes2, report2) = render::generate(&data, &p, &BTreeMap::new(), &job()).unwrap();
+            assert_eq!(report1.people, 10);
+            assert_eq!(report1.pages, report2.pages);
+            assert_eq!(
+                serde_json::to_value(&report1.entries).unwrap(),
+                serde_json::to_value(&report2.entries).unwrap()
+            );
+            assert_eq!(inspect_pdf(bytes1).unwrap().pages().len(), report1.pages);
+            assert_eq!(inspect_pdf(bytes2).unwrap().pages().len(), report2.pages);
+
+            // Inspect Draw ops directly for color mode invariants and card boundary safety
+            let selection = selection::select(&data, &p).unwrap();
+            let font = typography::Typography::new().unwrap();
+            let refs = BTreeMap::new();
+            let mut book = layout::Layout::new(&p, &font, &refs);
+            book.chapter(Chapter::Tree);
+            charts::draw(&mut book, &selection, &job(), true).unwrap();
+            let mut saw_colored_stroke = false;
+            let mut overview_text = String::new();
+            for sheet in &book.pages {
+                let mut clip = None;
+                for op in &sheet.ops {
+                    match op {
+                        Draw::ClipStart {
+                            x,
+                            y,
+                            width,
+                            height,
+                        } => clip = Some((*x, *y, *width, *height)),
+                        Draw::ClipEnd => clip = None,
+                        Draw::Rect {
+                            x,
+                            y,
+                            width,
+                            height,
+                        } if tiled => {
+                            let (cx, cy, cw, ch) = clip.unwrap();
+                            assert!(
+                                *x >= cx - 0.01
+                                    && *y >= cy - 0.01
+                                    && x + width <= cx + cw + 0.01
+                                    && y + height <= cy + ch + 0.01,
+                                "network card must never be cut by tile boundaries"
+                            );
+                        }
+                        Draw::Line { color, .. }
+                        | Draw::Curve { color, .. }
+                        | Draw::ArrowHead { color, .. } => {
+                            if color_mode == ColorMode::Grayscale {
+                                assert!(
+                                    color.0 == color.1 && color.1 == color.2,
+                                    "grayscale mode must emit neutral strokes, got {color:?}"
+                                );
+                            } else if color.0 != color.1 || color.1 != color.2 {
+                                saw_colored_stroke = true;
+                            }
+                        }
+                        Draw::Text { text, .. } => overview_text.push_str(text),
+                        _ => {}
+                    }
+                }
+            }
+            if color_mode == ColorMode::Color {
+                assert!(
+                    saw_colored_stroke,
+                    "color mode should emit high-contrast colored strokes"
+                );
+            }
+            if tiled {
+                assert!(overview_text.contains("关系网络挂图 · 分幅总览"));
+            }
+        }
+    }
+
+    // 2. Modern horizontal & Traditional vertical books (both generations+grayscale and network+color per §9.2)
+    for format in [Format::Modern, Format::Traditional] {
+        for (layout_mode, color_mode) in [
+            (ChartLayout::Generations, ColorMode::Grayscale),
+            (ChartLayout::Network, ColorMode::Color),
+        ] {
+            let mut p = plan(format);
+            p.scope.parent_types.push("custom".into());
+            p.scope.association_mode = AssociationMode::WithinSelected;
+            p.scope.exclude = vec![ids["outsider"].clone()];
+            p.chart.layout = layout_mode;
+            p.chart.color_mode = color_mode;
+
+            let (bytes, report) = render::generate(&data, &p, &BTreeMap::new(), &job()).unwrap();
+            assert_eq!(report.people, 10);
+            assert_eq!(inspect_pdf(bytes).unwrap().pages().len(), report.pages);
+
+            let selection = selection::select(&data, &p).unwrap();
+            let font = typography::Typography::new().unwrap();
+            let refs = BTreeMap::new();
+            let book = layout::book(
+                &data,
+                &p,
+                &selection,
+                &render::Assets::default(),
+                &font,
+                &refs,
+                &job(),
+            )
+            .unwrap();
+            let all_text: String = book
+                .pages
+                .iter()
+                .flat_map(|s| s.ops.iter())
+                .filter_map(|op| match op {
+                    Draw::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(all_text.contains("亲属关系"));
+            assert!(all_text.contains("关联关系"));
+            assert!(all_text.contains("徒弟（师徒）"));
+            assert!(all_text.contains("师父（师徒）"));
+            assert!(all_text.contains("宿敌"));
+            assert!(all_text.contains("〔异说：俄耳甫斯教传统〕"));
+            assert!(all_text.contains("与范围外人物（未收录详情）"));
+            assert!(
+                !all_text.contains("范围外秘密证人"),
+                "out-of-scope person's name must never leak into biographies"
+            );
+            assert!(
+                all_text.contains("《酒神的伴侣》"),
+                "Chapter::Sources must aggregate association sources and citations"
+            );
+        }
+    }
+}
+
+#[test]
+fn cross_column_edges_never_pierce_intermediate_cards_and_rightmost_curves_stay_in_bounds() {
+    use layout::Draw;
+
+    // 1. Audit Dionysus charts across both layouts and tiled/untiled modes
+    let (dionysus, ids) = dionysus_fixture();
+    for layout_mode in [ChartLayout::Generations, ChartLayout::Network] {
+        for tiled in [false, true] {
+            let mut p = plan(Format::Chart);
+            p.scope.parent_types.push("custom".into());
+            p.scope.association_mode = AssociationMode::WithinSelected;
+            p.scope.exclude = vec![ids["outsider"].clone()];
+            p.chart.layout = layout_mode;
+            p.chart.tiled = tiled;
+            p.chart.association_display = AssociationDisplay::LinesAndCards;
+
+            let selection = selection::select(&dionysus, &p).unwrap();
+            let font = typography::Typography::new().unwrap();
+            let refs = BTreeMap::new();
+            let mut book = layout::Layout::new(&p, &font, &refs);
+            book.chapter(Chapter::Tree);
+            charts::draw(&mut book, &selection, &job(), true).unwrap();
+
+            for sheet in &book.pages {
+                let mut clip: Option<(f32, f32, f32, f32)> = None;
+                let mut cards: Vec<(f32, f32, f32, f32)> = Vec::new();
+                let mut lines: Vec<(f32, f32, f32, f32)> = Vec::new();
+                for op in &sheet.ops {
+                    match *op {
+                        Draw::ClipStart {
+                            x,
+                            y,
+                            width,
+                            height,
+                        } => clip = Some((x, y, width, height)),
+                        Draw::ClipEnd => clip = None,
+                        Draw::Rect {
+                            x,
+                            y,
+                            width,
+                            height,
+                        } if clip.is_some() => cards.push((x, y, width, height)),
+                        Draw::Line {
+                            x, y, to_x, to_y, ..
+                        } if clip.is_some() => {
+                            let (cx, _, cw, _) = clip.unwrap();
+                            assert!(
+                                x >= cx - 0.01
+                                    && to_x >= cx - 0.01
+                                    && x <= cx + cw + 0.01
+                                    && to_x <= cx + cw + 0.01,
+                                "line outside clip bounds in {layout_mode:?} tiled={tiled}"
+                            );
+                            lines.push((x, y, to_x, to_y));
+                        }
+                        Draw::Curve {
+                            x,
+                            c1_x,
+                            c2_x,
+                            to_x,
+                            ..
+                        } if clip.is_some() => {
+                            let (cx, _, cw, _) = clip.unwrap();
+                            for px in [x, c1_x, c2_x, to_x] {
+                                assert!(
+                                    px >= cx - 0.01 && px <= cx + cw + 0.01,
+                                    "curve control/end x={px} outside clip [{cx}, {}] in {layout_mode:?} tiled={tiled}",
+                                    cx + cw
+                                );
+                            }
+                        }
+                        Draw::ArrowHead { tip_x, .. } if clip.is_some() => {
+                            let (cx, _, cw, _) = clip.unwrap();
+                            assert!(
+                                tip_x >= cx - 0.01 && tip_x <= cx + cw + 0.01,
+                                "arrowhead x={tip_x} outside clip [{cx}, {}] in {layout_mode:?} tiled={tiled}",
+                                cx + cw
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                for &(x1, y1, x2, y2) in &lines {
+                    let min_x = x1.min(x2);
+                    let max_x = x1.max(x2);
+                    let min_y = y1.min(y2);
+                    let max_y = y1.max(y2);
+                    for &(rx, ry, rw, rh) in &cards {
+                        let pierces = max_x > rx + 0.5
+                            && min_x < rx + rw - 0.5
+                            && max_y > ry + 0.5
+                            && min_y < ry + rh - 0.5;
+                        assert!(
+                            !pierces,
+                            "edge ({x1},{y1})->({x2},{y2}) pierces card ({rx},{ry},{rw},{rh}) in {layout_mode:?} tiled={tiled}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Rightmost-column SelfLoop & SameColumn curves on 3-column A4 tiled & untiled charts
+    let project_id = id(740_000);
+    let mut data = empty_project_data(&project_id);
+    // Gen 1 (col 0): P0, Gen 2 (col 1): P1, Gen 3 (col 2, rightmost on A4): P2 & P3
+    for (i, label) in ["一世祖", "二世", "三世甲", "三世乙"]
+        .into_iter()
+        .enumerate()
+    {
+        add_person(&mut data, &project_id, &id(740_001 + i), label);
+    }
+    let rt_mentor = id(740_100);
+    add_relation_type(
+        &mut data,
+        &project_id,
+        &rt_mentor,
+        "association",
+        "师徒",
+        "directed",
+        "师父",
+        "徒弟",
+        "dash_dot",
+        "amber",
+        1,
+    );
+    data.collections.get_mut("relationships").unwrap().extend([
+        json!({"id": id(740_201), "projectId": project_id, "category": "parent", "type": "biological", "fromPersonId": id(740_001), "toPersonId": id(740_002), "sourceIds": []}),
+        json!({"id": id(740_202), "projectId": project_id, "category": "parent", "type": "biological", "fromPersonId": id(740_002), "toPersonId": id(740_003), "sourceIds": []}),
+        json!({"id": id(740_203), "projectId": project_id, "category": "parent", "type": "biological", "fromPersonId": id(740_002), "toPersonId": id(740_004), "sourceIds": []}),
+        // Rightmost column same-column directed association (P2 -> P3)
+        json!({"id": id(740_204), "projectId": project_id, "category": "association", "type": "custom", "relationTypeId": &rt_mentor, "fromPersonId": id(740_003), "toPersonId": id(740_004), "sourceIds": []}),
+        // Rightmost column self-loop (P2 -> P2)
+        json!({"id": id(740_205), "projectId": project_id, "category": "association", "type": "custom", "relationTypeId": &rt_mentor, "fromPersonId": id(740_003), "toPersonId": id(740_003), "sourceIds": []}),
+    ]);
+
+    for tiled in [true, false] {
+        let mut p = plan(Format::Chart);
+        p.scope.association_mode = AssociationMode::WithinSelected;
+        p.chart.layout = ChartLayout::Generations;
+        p.chart.tiled = tiled;
+        p.chart.association_display = AssociationDisplay::LinesAndCards;
+
+        let selection = selection::select(&data, &p).unwrap();
+        let font = typography::Typography::new().unwrap();
+        let refs = BTreeMap::new();
+        let mut book = layout::Layout::new(&p, &font, &refs);
+        book.chapter(Chapter::Tree);
+        charts::draw(&mut book, &selection, &job(), true).unwrap();
+
+        let mut curves = 0usize;
+        let mut arrows = 0usize;
+        for sheet in &book.pages {
+            let mut clip: Option<(f32, f32, f32, f32)> = None;
+            for op in &sheet.ops {
+                match *op {
+                    Draw::ClipStart {
+                        x,
+                        y,
+                        width,
+                        height,
+                    } => clip = Some((x, y, width, height)),
+                    Draw::ClipEnd => clip = None,
+                    Draw::Curve {
+                        x,
+                        c1_x,
+                        c2_x,
+                        to_x,
+                        ..
+                    } if clip.is_some() => {
+                        let (cx, _, cw, _) = clip.unwrap();
+                        for px in [x, c1_x, c2_x, to_x] {
+                            assert!(
+                                px >= cx - 0.01 && px <= cx + cw + 0.01,
+                                "rightmost curve x={px} clipped outside [{cx}, {}] (tiled={tiled})",
+                                cx + cw
+                            );
+                        }
+                        curves += 1;
+                    }
+                    Draw::ArrowHead { tip_x, .. } if clip.is_some() => {
+                        let (cx, _, cw, _) = clip.unwrap();
+                        assert!(
+                            tip_x >= cx - 0.01 && tip_x <= cx + cw + 0.01,
+                            "rightmost arrow x={tip_x} clipped outside [{cx}, {}] (tiled={tiled})",
+                            cx + cw
+                        );
+                        arrows += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            curves >= 2 && arrows >= 2,
+            "expected both rightmost-column same-column curve and self-loop + arrowheads (tiled={tiled}), got curves={curves} arrows={arrows}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "explicit 10000-person + 6000-association stress & perf benchmark"]
+fn ten_thousand_people_with_associations_generations_and_network_stress() {
+    let mut data = fixture(10_000);
+    let project_id = data.project["id"].as_str().unwrap().to_owned();
+    let rt_mentor = id(850_001);
+    let rt_rival = id(850_002);
+    let rt_ally = id(850_003);
+    add_relation_type(
+        &mut data,
+        &project_id,
+        &rt_mentor,
+        "association",
+        "师徒",
+        "directed",
+        "师父",
+        "徒弟",
+        "dash_dot",
+        "amber",
+        10,
+    );
+    add_relation_type(
+        &mut data,
+        &project_id,
+        &rt_rival,
+        "association",
+        "宿敌",
+        "symmetric",
+        "",
+        "",
+        "short_dashed",
+        "red",
+        20,
+    );
+    add_relation_type(
+        &mut data,
+        &project_id,
+        &rt_ally,
+        "association",
+        "同盟",
+        "symmetric",
+        "",
+        "",
+        "dotted",
+        "blue",
+        30,
+    );
+    let rt_ids = [&rt_mentor, &rt_rival, &rt_ally];
+    let rels = data.collections.get_mut("relationships").unwrap();
+    for i in 0..6_000usize {
+        let a = (i * 13) % 10_000;
+        let b = (a + 1 + (i % 7)) % 10_000;
+        rels.push(json!({
+            "id": id(860_000 + i),
+            "projectId": project_id,
+            "category": "association",
+            "type": "custom",
+            "relationTypeId": rt_ids[i % 3],
+            "fromPersonId": id(a),
+            "toPersonId": id(b),
+            "sourceIds": []
+        }));
+    }
+
+    for chart_layout in [ChartLayout::Generations, ChartLayout::Network] {
+        let mut p = plan(Format::Chart);
+        p.scope.association_mode = AssociationMode::WithinSelected;
+        p.chart.layout = chart_layout;
+        p.chart.tiled = true;
+        p.chart.association_display = AssociationDisplay::LinesAndCards;
+        p.chart.color_mode = ColorMode::Color;
+
+        let start = std::time::Instant::now();
+        let (bytes, report) = render::generate(&data, &p, &BTreeMap::new(), &job()).unwrap();
+        let elapsed_ms = start.elapsed().as_millis();
+        assert_eq!(report.people, 10_000);
+        assert_eq!(report.relationships, 9_998 + 6_000);
+        assert_eq!(
+            inspect_pdf(bytes.clone()).unwrap().pages().len(),
+            report.pages
+        );
+        // Verify deterministic layout & pagination on repeated run
+        let (_, report2) = render::generate(&data, &p, &BTreeMap::new(), &job()).unwrap();
+        assert_eq!(report.pages, report2.pages);
+        assert_eq!(
+            report
+                .entries
+                .iter()
+                .map(|e| (&e.id, e.number, e.page))
+                .collect::<Vec<_>>(),
+            report2
+                .entries
+                .iter()
+                .map(|e| (&e.id, e.number, e.page))
+                .collect::<Vec<_>>()
+        );
+        eprintln!(
+            "stress-10k-assoc layout={chart_layout:?} people={} relationships={} pages={} elapsed_ms={} bytes={}",
+            report.people,
+            report.relationships,
+            report.pages,
+            elapsed_ms,
+            bytes.len()
+        );
+
+        // Verify fast cancellation response on 10k + 6k dataset
+        let cancel_job = job();
+        cancel_job.cancel.store(true, Ordering::Relaxed);
+        let cancel_start = std::time::Instant::now();
+        assert!(render::generate(&data, &p, &BTreeMap::new(), &cancel_job).is_err());
+        assert!(cancel_start.elapsed().as_millis() < 100);
     }
 }

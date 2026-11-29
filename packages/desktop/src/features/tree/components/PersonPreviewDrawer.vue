@@ -12,7 +12,12 @@ import { RouterLink, useRoute, useRouter } from 'vue-router'
 import BaseButton from '../../../design-system/BaseButton.vue'
 import BaseDrawer from '../../../design-system/BaseDrawer.vue'
 import { getPrimaryName } from '../../../shared/domain/personNames'
-import type { Person, Relationship } from '../../../shared/domain/types'
+import {
+  formatCertaintyAndTraditionBadge,
+  formatCustomRelationPerspectiveLabel,
+} from '../../../shared/domain/relationTypes'
+import { useRelationTypesStore } from '../../../app/stores/relationTypes'
+import type { Person, RelationType, Relationship } from '../../../shared/domain/types'
 import { relationshipDisplayLabel } from '../../relationships/composables/useRelationshipEditor'
 import personPlaceholder from '../../../assets/person-placeholder.png'
 
@@ -21,12 +26,14 @@ const props = defineProps<{
   person: Person | undefined
   relationships: Relationship[]
   people: Person[]
+  relationTypes?: RelationType[]
   collapsed: boolean
   isCenter: boolean
   inline?: boolean
 }>()
 const route = useRoute()
 const router = useRouter()
+const relationTypesStore = useRelationTypesStore()
 const emit = defineEmits<{
   close: []
   center: [personId: string]
@@ -47,6 +54,26 @@ function relativePerson(relationship: Relationship): Person | undefined {
 function relativeName(relationship: Relationship) {
   const person = relativePerson(relationship)
   return person ? primaryName(person) : t('未知人物')
+}
+
+function formatRelationshipLabel(relationship: Relationship): string {
+  if (!props.person) return ''
+  let label: string
+  if (relationship.type === 'custom') {
+    const relationType = relationship.relationTypeId
+      ? props.relationTypes?.find(({ id }) => id === relationship.relationTypeId)
+        ?? relationTypesStore.getById(relationship.relationTypeId, props.person.projectId)
+      : undefined
+    if (relationType) {
+      label = formatCustomRelationPerspectiveLabel(relationType, relationship.fromPersonId === props.person.id)
+    } else {
+      label = relationship.category === 'association' ? t('关联关系') : t('自定义关系')
+    }
+  } else {
+    label = relationshipDisplayLabel(relationship, props.person.id, relativePerson(relationship))
+  }
+  const badge = formatCertaintyAndTraditionBadge(relationship.certainty, relationship.tradition)
+  return badge ? `${label} ${badge}` : label
 }
 
 function treeReturnPath(person: Person): string {
@@ -103,7 +130,7 @@ function treeReturnPath(person: Person): string {
         <h4 id="preview-relationships">{{ t('直接关系') }}</h4>
         <ul v-if="relationships.length">
           <li v-for="relationship in relationships" :key="relationship.id">
-            <strong>{{ relationshipDisplayLabel(relationship, person.id, relativePerson(relationship)) }}</strong>
+            <strong>{{ formatRelationshipLabel(relationship) }}</strong>
             <span>{{ relativeName(relationship) }}</span>
           </li>
         </ul>
@@ -138,7 +165,7 @@ function treeReturnPath(person: Person): string {
 </template>
 
 <style scoped>
-.person-preview { display: grid; gap: 1.15rem; }
+.person-preview { display: grid; gap: 1.15rem; color: var(--color-text); }
 .person-preview header { display: flex; align-items: center; gap: var(--space-3); }
 .person-preview__avatar { width: 4.25rem; height: 4.25rem; border-radius: 50%; object-fit: cover; }
 .person-preview__identity { min-width: 0; flex: 1; }
@@ -159,15 +186,16 @@ function treeReturnPath(person: Person): string {
 .person-preview footer > :is(a, button) { display: inline-flex; min-width: 0; min-height: 2.75rem; align-items: center; justify-content: center; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-sm); font-size: .875rem; font-weight: 650; line-height: 1; white-space: nowrap; }
 .person-preview footer :deep(svg) { flex-shrink: 0; }
 .person-preview__full-width, .person-preview__view-sources { grid-column: 1 / -1; }
-.person-preview__kinship { border: 1px solid var(--color-border); color: var(--color-primary); text-decoration: none; }
+.person-preview__kinship { border: 1px solid var(--color-border); background: var(--color-surface); color: var(--color-primary); text-decoration: none; }
 .person-preview__kinship:hover { background: var(--color-muted-surface); }
 .person-preview__section-title { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
 .person-preview__section-title h4 { margin: 0; font-family: var(--font-heading); font-size: 1.05rem; }
 .person-preview__section-title span { color: var(--color-primary); font-size: .72rem; }
-.person-preview__sources article { display: flex; gap: .7rem; margin-top: .7rem; padding: .8rem; border: 1px solid #dfd2bd; border-radius: .35rem; background: #fcf8ef; }
+.person-preview__sources article { display: flex; gap: .7rem; margin-top: .7rem; padding: .8rem; border: 1px solid var(--color-border); border-radius: .35rem; background: var(--color-paper-tint); }
 .person-preview__sources article p { margin: .3rem 0 0; color: var(--color-muted); font-size: .72rem; line-height: 1.6; }
-.person-preview__source-number { display: grid; width: 1.35rem; height: 1.35rem; flex: 0 0 auto; place-items: center; border-radius: 50%; background: #315d45; color: white; font-size: .7rem; }
-.person-preview__view-sources { border: 1px solid #315d45; background: #315d45; color: white; text-decoration: none; }
+.person-preview__source-number { display: grid; width: 1.35rem; height: 1.35rem; flex: 0 0 auto; place-items: center; border-radius: 50%; background: var(--color-primary); color: var(--color-surface); font-size: .7rem; font-weight: 700; }
+.person-preview__view-sources { border: 1px solid var(--color-primary); background: var(--color-primary); color: var(--color-surface); text-decoration: none; }
+.person-preview__view-sources:hover { opacity: .92; }
 
 :deep(.base-drawer__surface--inline .base-drawer__header) { padding: 1rem 1.15rem; }
 :deep(.base-drawer__surface--inline .base-drawer__title) { font-size: 1rem; }

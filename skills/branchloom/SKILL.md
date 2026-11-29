@@ -12,8 +12,9 @@ does not require developers to access user data or prohibit authorized edits to 
 
 For printed genealogy books or wall charts, direct users to the app's **编印族谱** page. There is no
 public PDF-generation or publication-plan editing CLI command. Project packages preserve optional
-`publicationPlans` in format `1.1.0`; importing format `1.0.0` remains supported. Do not substitute
-internal publication RPCs for the public CLI or discard the plans while exchanging project data.
+`publicationPlans` and custom `relationTypes` in format `1.2.0`; importing formats `1.0.0` and
+`1.1.0` remains supported. Do not substitute internal publication RPCs for the public CLI or
+discard the plans or relation types while exchanging project data.
 
 Places may have optional WGS84 decimal-degree `coordinates` with both numeric `latitude` and
 `longitude`. Complete project exchange and sync preserve them; GEDCOM does not. The place write
@@ -81,8 +82,10 @@ per-record confirmation to a named project and bounded dataset, such as “无�
 Do not ask again to activate a clearly authorized session. State the project ID, allowed operations,
 checkpoint interval, and stop conditions once, then follow these limits:
 
-- Allowed operations: `person/event/source/citation create`, additive `relationship add`, a batch
-  containing only `person/create` and `relationship/add`, and a normal-risk manual project snapshot.
+- Allowed operations: `person/event/source/citation/relation-type create`, idempotent
+  `relation-type import-preset`, additive `relationship add`, a batch containing only
+  `person/create` and `relationship/add` (which may reference an existing same-project
+  `relationTypeId`), and a normal-risk manual project snapshot.
 - Each entity create/add must be new; all references must resolve within the same project. Every
   preview must have no warnings or cascade. Relationship additions, including batches, still need
   the returned destructive token.
@@ -111,14 +114,18 @@ preparation; do not turn a workflow preference into an additional approval requi
   normally belong in the person's `birth` field; a separate event or newly created source/citation
   lies outside this batch subset.
 - For field shapes and associations, read only the relevant [person](references/cli-reference.md#person-input),
-  [event](references/cli-reference.md#event-input), [relationship](references/cli-reference.md#relationship-input),
-  or [source/citation](references/cli-reference.md#source-and-citation-input) section. Use stable
+  [event](references/cli-reference.md#event-input), [relation type](references/cli-reference.md#relation-type-input),
+  [relationship](references/cli-reference.md#relationship-input), or
+  [source/citation](references/cli-reference.md#source-and-citation-input) section. Use stable
   same-project references and preserve historical date uncertainty without inventing boundaries.
+  Custom relationships require an existing same-project `relationTypeId` whose `topology` matches
+  `category`; never silently delete referencing relationships to clear `RELATION_TYPE_IN_USE`.
 - Import an avatar with the [local-file command](references/cli-reference.md#snapshots-and-avatars).
   Pass only the user-provided absolute file path; do not inspect, encode, print, upload, or copy image
   bytes yourself. The shared core handles copying, hashing, and deduplication.
 - Use [project exchange commands](references/cli-reference.md#project-exchange) for `.blp` and GEDCOM;
-  report `summary.warnings` for lossy GEDCOM exchange.
+  report `summary.warnings`, `summary.skippedCustomRelationships`, and `summary.skippedRelationTypes`
+  for lossy GEDCOM exchange.
 - GitHub synchronization requires an explicit request for that external action. For conflicts, use
   [GitHub commands and resolution files](references/cli-reference.md#github-conflicts), collect the
   user's choice for each conflict, and never push unresolved conflicts.

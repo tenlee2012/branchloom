@@ -64,6 +64,25 @@ describe('Android native project preparation', () => {
     expect(readFileSync(manifest, 'utf8')).toBe('<manifest />')
   })
 
+  it('injects .blp intent filters and singleTask launchMode idempotently when MainActivity is present', () => {
+    const { workspace, generated, initialize } = fixture()
+    initialize()
+    const manifest = path.join(generated, 'app/src/main/AndroidManifest.xml')
+    writeFileSync(
+      manifest,
+      `<manifest><application><activity android:name=".MainActivity"><intent-filter /></activity></application></manifest>`,
+    )
+    syncAndroidProject(workspace)
+    const once = readFileSync(manifest, 'utf8')
+    expect(once).toContain('android:launchMode="singleTask"')
+    expect(once).toContain('application/vnd.branchloom.project+zip')
+    expect(once).toContain('android:pathPattern=".*\\\\.blp"')
+    expect(once).toContain('android.intent.action.SEND')
+
+    syncAndroidProject(workspace)
+    expect(readFileSync(manifest, 'utf8')).toBe(once)
+  })
+
   it('fails before a build without creating a partial Android project', async () => {
     const { workspace, generated } = fixture()
     const runner = vi.fn()

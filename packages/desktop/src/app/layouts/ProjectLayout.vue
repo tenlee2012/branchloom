@@ -11,6 +11,7 @@ import { NATIVE_STATE_REFRESHED_EVENT } from '../../shared/repository/TauriRepos
 import { BrowserRecentProjectLocations } from '../../features/projects/model/recentProjectLocations'
 import { selectInitialProject } from '../startup'
 import { useMediaQuery } from '../../shared/composables/useMediaQuery'
+import { DEFAULT_PROJECT_DISPLAY_STYLE, normalizeProjectDisplayStyle } from '../../shared/domain/displayStyle'
 import { loadRuntimeCapabilities } from '../../shared/runtimeCapabilities'
 import appIcon from '../../../src-tauri/icons/icon.png'
 
@@ -114,10 +115,24 @@ watch(
   { immediate: true },
 )
 
+watch(
+  () => session.currentProject?.displayStyle?.theme,
+  () => {
+    if (typeof document === 'undefined') return
+    document.documentElement.dataset.appTheme = normalizeProjectDisplayStyle(
+      session.currentProject?.displayStyle,
+    ).theme
+  },
+  { immediate: true, flush: 'sync' },
+)
+
 onBeforeUnmount(() => {
   window.removeEventListener(NATIVE_STATE_REFRESHED_EVENT, refreshProjectInPlace)
   latestRequest += 1
   session.closeProject()
+  if (typeof document !== 'undefined') {
+    document.documentElement.dataset.appTheme = DEFAULT_PROJECT_DISPLAY_STYLE.theme
+  }
 })
 </script>
 
@@ -267,8 +282,8 @@ onBeforeUnmount(() => {
   overflow: auto;
   padding: clamp(1.5rem, 4vw, 3.5rem);
   background:
-    linear-gradient(rgb(80 107 87 / 3%) 1px, transparent 1px),
-    linear-gradient(90deg, rgb(80 107 87 / 3%) 1px, transparent 1px),
+    linear-gradient(var(--color-grid-line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--color-grid-line) 1px, transparent 1px),
     var(--color-background);
   background-size: 2rem 2rem;
 }
@@ -276,7 +291,7 @@ onBeforeUnmount(() => {
 .project-layout__main--canvas {
   overflow: hidden;
   padding: 0;
-  background: var(--color-surface);
+  background: var(--color-canvas-bg);
 }
 
 .project-layout__main--management {

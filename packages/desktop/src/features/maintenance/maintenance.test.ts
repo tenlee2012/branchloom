@@ -154,11 +154,11 @@ describe('project inspection', () => {
     const issues = await makeCorruptInspectionRepository().inspectProject(PROJECT_ID)
     const codes = issues.map(({ code }) => code)
     expect(codes).toEqual(expect.arrayContaining([
-      'self-parent', 'ancestor-cycle', 'death-before-birth', 'event-outside-lifespan',
+      'self-relationship', 'ancestor-cycle', 'death-before-birth', 'event-outside-lifespan',
       'missing-attachment', 'damaged-attachment', 'unused-source', 'possible-duplicate',
       'incomplete-date', 'missing-place',
     ]))
-    expect(issues.filter(({ code }) => ['self-parent', 'ancestor-cycle'].includes(code)).every(({ severity }) => severity === 'error')).toBe(true)
+    expect(issues.filter(({ code }) => ['self-relationship', 'ancestor-cycle'].includes(code)).every(({ severity }) => severity === 'info')).toBe(true)
     expect(issues.filter(({ code }) => ['death-before-birth', 'event-outside-lifespan', 'incomplete-date', 'missing-place'].includes(code)).every(({ severity }) => severity === 'warning')).toBe(true)
   })
 
@@ -167,7 +167,9 @@ describe('project inspection', () => {
     const issues = await repository.inspectProject(PROJECT_ID)
     const { wrapper } = await mountWithRoute(IssueList, repository, `/project/${PROJECT_ID}/manage/checks`, { projectId: PROJECT_ID, issues })
 
-    expect(wrapper.get('[aria-label="结构错误"]').text()).toContain('人物不能成为自己的父母')
+    expect(wrapper.get('[aria-label="提示"]').text()).toContain('人物与自身的关系')
+    expect(wrapper.get('[aria-label="提示"]').text()).toContain('亲属环路')
+    expect(wrapper.find('[aria-label="结构错误"]').exists()).toBe(false)
     expect(wrapper.get('[aria-label="警告"]').text()).toContain('日期')
     expect(wrapper.findAll('a').length).toBeGreaterThanOrEqual(5)
     expect(wrapper.findAll('a').every((link) => link.text().includes('查看资料'))).toBe(true)

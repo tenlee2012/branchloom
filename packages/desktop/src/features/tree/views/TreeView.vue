@@ -15,12 +15,21 @@ import type {
   Person,
   Place,
   Project,
+  ProjectDisplayStyle,
   PrototypeState,
   Relationship,
   Source,
 } from '../../../shared/domain/types'
+import {
+  DEFAULT_PROJECT_DISPLAY_STYLE,
+  GRAPH_THEMES,
+  normalizeProjectDisplayStyle,
+} from '../../../shared/domain/displayStyle'
 import { getPrimaryName } from '../../../shared/domain/personNames'
 import { buildKinshipDescriptions } from '../../../shared/domain/kinship'
+import { useNotificationsStore } from '../../../app/stores/notifications'
+import { useRelationTypesStore } from '../../../app/stores/relationTypes'
+import { useSessionStore } from '../../../app/stores/session'
 import { useBranchloomRepository } from '../../../shared/repository/injection'
 import QuickAddRelativeDialog from '../../relationships/components/QuickAddRelativeDialog.vue'
 import RelationshipEditor from '../../relationships/components/RelationshipEditor.vue'
@@ -29,12 +38,22 @@ import PersonQuickActions from '../components/PersonQuickActions.vue'
 import PersonPreviewDrawer from '../components/PersonPreviewDrawer.vue'
 import RelationshipResearchPanel from '../components/RelationshipResearchPanel.vue'
 import TreeToolbar from '../components/TreeToolbar.vue'
-import { buildVisibleGraph, type TreeMode, type VisibleGraph } from '../model/buildVisibleGraph'
+import {
+  buildVisibleGraph,
+  buildVisibleGraphLegend,
+  type CanvasLayoutMode,
+  type TreeMode,
+  type VisibleGraph,
+  type VisibleLegendItem,
+} from '../model/buildVisibleGraph'
 
 const props = withDefaults(defineProps<{ warningThreshold?: number }>(), { warningThreshold: 80 })
 const route = useRoute()
 const router = useRouter()
 const repository = useBranchloomRepository()
+const relationTypesStore = useRelationTypesStore()
+const session = useSessionStore()
+const notifications = useNotificationsStore()
 const projectId = computed(() => String(route.params.projectId ?? ''))
 const project = ref<Project>()
 const data = shallowRef<PrototypeState>()
@@ -50,6 +69,12 @@ const loadError = ref('')
 const centerPersonId = ref('')
 const selectedPersonId = ref('')
 const mode = ref<TreeMode>('combined')
+const canvasLayout = ref<CanvasLayoutMode>('tree')
+const showAssociations = ref(true)
+const associationTypeFilter = ref('')
+const legendCollapsed = ref(false)
+const hiddenRelationKeys = ref<ReadonlySet<string>>(new Set())
+const hoveredLegendKey = ref('')
 const generationsUp = ref(2)
 const generationsDown = ref(2)
 const personSearch = ref('')
@@ -82,10 +107,22 @@ const graphComponent = ref<{
 } | null>(null)
 let latestRequest = 0
 let latestDirectoryRequest = 0
+let latestDisplayStyleRequest = 0
+
+const activeDisplayStyle = computed<Required<ProjectDisplayStyle>>(() =>
+  normalizeProjectDisplayStyle(project.value?.displayStyle ?? DEFAULT_PROJECT_DISPLAY_STYLE))
+const activeTheme = computed(() => GRAPH_THEMES[activeDisplayStyle.value.theme])
+const highlightedRelationKey = computed(() =>
+  hoveredLegendKey.value && !hiddenRelationKeys.value.has(hoveredLegendKey.value)
+    ? hoveredLegendKey.value
+    : '')
+const hasLegendFilters = computed(() =>
+  hiddenRelationKeys.value.size > 0 || highlightedRelationKey.value !== '')
 
 const people = computed(() => uniqueById([...(data.value?.people ?? []), ...directoryPeople.value])
   .filter(({ deletedAt }) => !deletedAt))
 const relationships = computed(() => data.value?.relationships ?? [])
+const relationTypes = computed(() => relationTypesStore.getForProject(projectId.value))
 const centerPerson = computed(() => people.value.find(({ id }) => id === centerPersonId.value))
 const selectedPerson = computed(() => people.value.find(({ id }) => id === selectedPersonId.value))
 const previewPersonId = computed(() => {
@@ -118,6 +155,10 @@ const graph = computed(() => {
       generationsDown: mode.value === 'ancestors' ? 0 : generationsDown.value,
       collapsedPersonIds: collapsedPersonIds.value,
       warningThreshold: props.warningThreshold,
+      relationTypes: relationTypes.value,
+      showAssociations: showAssociations.value,
+      associationTypeFilter: associationTypeFilter.value,
+      canvasLayout: canvasLayout.value,
     })
   if (!sliceMeta.value || visible.status === 'missing-center') return visible
   return {
@@ -127,6 +168,7 @@ const graph = computed(() => {
     limits: sliceMeta.value.limits,
   }
 })
+const legendItems = computed(() => buildVisibleGraphLegend(graph.value.edges, relationTypes.value))
 const annotations = computed(() => {
   const query = personSearch.value.trim().toLowerCase()
   return {
@@ -161,6 +203,9 @@ watch(projectId, () => {
   personSearch.value = ''
   personSearchState.value = 'idle'
   pendingSearchPersonId.value = ''
+  associationTypeFilter.value = ''
+  hiddenRelationKeys.value = new Set()
+  hoveredLegendKey.value = ''
   researchClosed.value = false
   relationshipEditorOpen.value = false
   void load()
@@ -241,6 +286,7 @@ async function load() {
       repository.listSources(scopedProjectId),
       repository.listCitations(scopedProjectId),
       repository.listPlaces(scopedProjectId),
+      relationTypesStore.load(repository, scopedProjectId, { force: true }),
     ])
     const relationshipId = locatedRelationshipId.value
     const targetRelationship = relationshipId
@@ -281,6 +327,7 @@ async function load() {
     if (request !== latestRequest || scopedProjectId !== projectId.value
       || requestedPreviewPersonId !== previewPersonId.value) return
     project.value = loadedProject
+    session.openProject(loadedProject, repository.getHistoryState())
     directoryPeople.value = peoplePage.items
     researchSources.value = loadedSources
     researchCitations.value = loadedCitations
@@ -339,6 +386,7 @@ function applySlice(
     organizations: [],
     careers: [],
     personTitles: [],
+    relationTypes: relationTypes.value,
     relationships: uniqueById([...(slice?.relationships ?? []), ...(targetRelationship ? [targetRelationship] : [])]),
     places: slice?.places ?? [],
     events: [], sources: [], citations: [], attachments: [], attachmentLinks: [], snapshots: [], issues: [],
@@ -420,6 +468,76 @@ async function closePersonPreview() {
   if (!previewPersonId.value) return
   const { previewPersonId: _previewPersonId, ...query } = route.query
   await router.replace({ query })
+}
+
+function updateAssociationTypeFilter(nextFilter: string) {
+  associationTypeFilter.value = nextFilter
+  if (nextFilter) {
+    const selected = relationTypes.value.find(({ id }) => id === nextFilter)
+    if (!selected || selected.topology === 'association') showAssociations.value = true
+  }
+}
+
+async function updateDisplayStyle(nextStyle: ProjectDisplayStyle) {
+  const current = project.value
+  if (!current || current.id !== projectId.value) return
+  const normalized = normalizeProjectDisplayStyle(nextStyle)
+  const previousProject = current
+  const optimistic: Project = { ...current, displayStyle: normalized }
+  const request = ++latestDisplayStyleRequest
+  project.value = optimistic
+  session.openProject(optimistic)
+  try {
+    const saved = await repository.updateProject(current.id, { displayStyle: normalized })
+    if (request !== latestDisplayStyleRequest || projectId.value !== current.id) return
+    project.value = saved
+    session.openProject(saved)
+  } catch (error) {
+    if (request !== latestDisplayStyleRequest || projectId.value !== current.id) return
+    project.value = previousProject
+    session.openProject(previousProject)
+    const message = error instanceof Error ? localizeSystemMessage(error.message) : t('项目显示风格设置无效')
+    notifications.push(message, 'danger')
+  }
+}
+
+function isLegendHidden(key: string): boolean {
+  return hiddenRelationKeys.value.has(key)
+}
+
+function toggleLegendItem(key: string) {
+  const next = new Set(hiddenRelationKeys.value)
+  if (next.has(key)) {
+    next.delete(key)
+  } else {
+    next.add(key)
+    if (hoveredLegendKey.value === key) hoveredLegendKey.value = ''
+  }
+  hiddenRelationKeys.value = next
+}
+
+function setHoveredLegendKey(key: string) {
+  if (!isLegendHidden(key)) hoveredLegendKey.value = key
+}
+
+function clearHoveredLegendKey(key: string) {
+  if (hoveredLegendKey.value === key) hoveredLegendKey.value = ''
+}
+
+function resetLegendFilters() {
+  hiddenRelationKeys.value = new Set()
+  hoveredLegendKey.value = ''
+}
+
+function legendStrokeColor(item: VisibleLegendItem): string {
+  const theme = activeTheme.value
+  if (item.type !== 'custom') return theme.edge[item.type] ?? item.strokeColor
+  const relationType = item.relationTypeId
+    ? relationTypes.value.find(({ id }) => id === item.relationTypeId)
+    : undefined
+  return relationType
+    ? theme.customColorMap[relationType.colorToken].stroke
+    : item.strokeColor
 }
 
 async function changeMode(nextMode: TreeMode) {
@@ -520,6 +638,11 @@ defineExpose({ fitCanvas, addPerson })
 
     <TreeToolbar
       :mode="mode"
+      :canvas-layout="canvasLayout"
+      :show-associations="showAssociations"
+      :association-type-filter="associationTypeFilter"
+      :relation-types="relationTypes"
+      :display-style="activeDisplayStyle"
       :generations-up="generationsUp"
       :generations-down="generationsDown"
       :density="density"
@@ -533,6 +656,10 @@ defineExpose({ fitCanvas, addPerson })
       :collapsed-count="collapsedPersonIds.size"
       :zoom-level="zoomLevel"
       @update-mode="changeMode"
+      @update-canvas-layout="canvasLayout = $event"
+      @update-show-associations="showAssociations = $event"
+      @update-association-type-filter="updateAssociationTypeFilter"
+      @update-display-style="updateDisplayStyle"
       @update-generations-up="generationsUp = $event"
       @update-generations-down="generationsDown = $event"
       @update-density="density = $event"
@@ -593,6 +720,10 @@ defineExpose({ fitCanvas, addPerson })
           ref="graphComponent"
           :graph="graph"
           :density="density"
+          :layout-mode="canvasLayout"
+          :display-style="activeDisplayStyle"
+          :hidden-relation-keys="hiddenRelationKeys"
+          :highlighted-relation-key="highlightedRelationKey"
           :selected-person-id="selectedPersonId"
           :annotations="annotations"
           @node-click="selectPerson"
@@ -610,12 +741,65 @@ defineExpose({ fitCanvas, addPerson })
         />
         <div v-if="centerPerson" class="visually-hidden" aria-live="polite"> {{ t('中心人物：') }}<strong>{{ primaryName(centerPerson) }}</strong>
         </div>
-        <div class="tree-view__legend" :aria-label="t('关系图例')">
-          <span><i class="married" aria-hidden="true"></i>{{ t('婚姻') }}</span>
-          <span><i class="biological" aria-hidden="true"></i>{{ t('父母子女') }}</span>
-          <span><i class="adoptive" aria-hidden="true"></i>{{ t('收养') }}</span>
-          <span class="visually-hidden">{{ t('亲生 继亲 监护 订婚 事实伴侣 分居 离异') }}</span>
-        </div>
+        <section v-if="legendItems.length" class="tree-view__legend" :aria-label="t('关系图例')">
+          <header class="tree-view__legend-header">
+            <strong>{{ t('图例') }}</strong>
+            <div class="tree-view__legend-controls">
+              <button
+                v-if="hasLegendFilters"
+                type="button"
+                class="tree-view__legend-reset"
+                :aria-label="t('重置图例筛选')"
+                @click="resetLegendFilters"
+              >{{ t('显示全部关系') }}</button>
+              <button
+                type="button"
+                class="tree-view__legend-toggle"
+                :aria-expanded="!legendCollapsed"
+                :aria-label="legendCollapsed ? t('展开图例') : t('收起图例')"
+                @click="legendCollapsed = !legendCollapsed"
+              >{{ legendCollapsed ? t('展开图例') : t('收起图例') }}</button>
+            </div>
+          </header>
+          <ul v-if="!legendCollapsed" class="tree-view__legend-list" :aria-label="t('筛选关系图例')">
+            <li v-for="item in legendItems" :key="item.key" :data-legend-key="item.key">
+              <button
+                type="button"
+                class="tree-view__legend-item"
+                :class="{
+                  'is-hidden': isLegendHidden(item.key),
+                  'is-highlighted': highlightedRelationKey === item.key && !isLegendHidden(item.key),
+                }"
+                :aria-pressed="!isLegendHidden(item.key)"
+                :aria-label="isLegendHidden(item.key) ? t('点击显示「{0}」连线', [item.label]) : t('点击隐藏「{0}」连线', [item.label])"
+                :title="t('点击切换显示或高亮该关系类型')"
+                @click="toggleLegendItem(item.key)"
+                @mouseenter="setHoveredLegendKey(item.key)"
+                @mouseleave="clearHoveredLegendKey(item.key)"
+                @focus="setHoveredLegendKey(item.key)"
+                @blur="clearHoveredLegendKey(item.key)"
+              >
+                <svg width="36" height="14" viewBox="0 0 36 14" aria-hidden="true">
+                  <line
+                    x1="2"
+                    y1="7"
+                    :x2="item.showArrow ? 27 : 34"
+                    y2="7"
+                    :stroke="legendStrokeColor(item)"
+                    stroke-width="2.5"
+                    :stroke-dasharray="item.svgDashArray || undefined"
+                  />
+                  <polygon
+                    v-if="item.showArrow"
+                    points="26,3 35,7 26,11"
+                    :fill="legendStrokeColor(item)"
+                  />
+                </svg>
+                <span>{{ item.label }}</span>
+              </button>
+            </li>
+          </ul>
+        </section>
         <div class="tree-view__canvas-actions" :aria-label="t('画布工具')">
           <button type="button" :aria-label="t('拖动画布')"><IconArrowsMove :size="22" aria-hidden="true" /></button>
           <button type="button" :aria-label="t('适应家谱')" @click="graphComponent?.fit()"><IconMaximize :size="22" aria-hidden="true" /></button>
@@ -629,6 +813,7 @@ defineExpose({ fitCanvas, addPerson })
         :person="selectedPerson"
         :relationships="selectedRelationships"
         :people="people"
+        :relation-types="relationTypes"
         :collapsed="selectedPerson ? collapsedPersonIds.has(selectedPerson.id) : false"
         :is-center="selectedPerson?.id === centerPersonId"
         @close="closePersonPreview"
@@ -644,6 +829,7 @@ defineExpose({ fitCanvas, addPerson })
         :places="researchPlaces"
         :sources="researchSources"
         :citations="researchCitations"
+        :relation-types="relationTypes"
         @close="researchClosed = true"
         @edit="relationshipEditorOpen = true"
       />
@@ -670,10 +856,10 @@ defineExpose({ fitCanvas, addPerson })
 </template>
 
 <style scoped>
-.tree-view { position: relative; display: grid; height: 100%; min-height: 0; grid-template-rows: auto minmax(0, 1fr); background: var(--color-card); }
+.tree-view { position: relative; display: grid; height: 100%; min-height: 0; grid-template-rows: auto minmax(0, 1fr); background: var(--color-card); color: var(--color-text); }
 .tree-view__workbench { display: grid; min-width: 0; min-height: 0; grid-template-columns: minmax(0, 1fr) 26rem; }
 .tree-view__workbench--no-panel { grid-template-columns: minmax(0, 1fr); }
-.tree-view__state, .tree-view__empty, .tree-view__threshold { display: grid; min-height: 28rem; place-content: center; justify-items: center; gap: var(--space-3); padding: var(--space-8); background: var(--color-surface); text-align: center; }
+.tree-view__state, .tree-view__empty, .tree-view__threshold { display: grid; min-height: 28rem; place-content: center; justify-items: center; gap: var(--space-3); padding: var(--space-8); background: var(--color-surface); color: var(--color-text); text-align: center; }
 .tree-view__located { position: absolute; z-index: 8; top: 5rem; left: 50%; padding: var(--space-2) var(--space-3); margin: 0; transform: translateX(-50%); border-radius: var(--radius-sm); background: var(--color-info-surface); color: var(--color-info); }
 .tree-view__state--error { border-color: var(--color-danger); background: var(--color-danger-surface); color: var(--color-danger); }
 .tree-view__spinner { width: 2rem; height: 2rem; border: 3px solid var(--color-border); border-top-color: var(--color-primary); border-radius: 50%; animation: spin .7s linear infinite; }
@@ -683,14 +869,20 @@ defineExpose({ fitCanvas, addPerson })
 .tree-view__threshold-mark { display: grid; width: 3rem; height: 3rem; place-items: center; border-radius: 50%; background: var(--color-warning-surface); color: var(--color-warning); font-family: var(--font-heading); font-size: 1.5rem; }
 .tree-view__threshold p { margin-bottom: 0; color: var(--color-muted); }
 .tree-view__canvas-wrap { position: relative; min-width: 0; min-height: 0; overflow: hidden; border-right: 1px solid var(--color-border); background: var(--color-card); }
-.tree-view__legend { position: absolute; z-index: 2; top: 1.25rem; left: 1.25rem; display: grid; gap: .65rem; padding: .75rem .85rem; border: 1px solid var(--color-border); border-radius: .35rem; background: rgb(255 253 248 / 95%); color: var(--color-muted); font-size: .72rem; }
-.tree-view__legend span { display: flex; align-items: center; gap: var(--space-1); }
-.tree-view__legend i { display: block; width: 2.5rem; height: 0; flex: 0 0 2.5rem; border-top: 3px solid #506b57; }
-.tree-view__legend .married { border-color: #a76548; }
-.tree-view__legend .biological { border-color: #506b57; }
-.tree-view__legend .adoptive { border-color: #9b783d; border-top-style: dashed; }
+.tree-view__legend { position: absolute; z-index: 2; top: 1.25rem; left: 1.25rem; display: grid; max-width: 17.5rem; max-height: 22rem; overflow: auto; gap: .45rem; padding: .65rem .75rem; border: 1px solid var(--color-border); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--color-card) 94%, transparent); backdrop-filter: blur(8px); color: var(--color-muted); font-size: .74rem; box-shadow: var(--shadow-sm); }
+.tree-view__legend-header { display: flex; align-items: center; justify-content: space-between; gap: .6rem; }
+.tree-view__legend-header strong { color: var(--color-text); font-size: .76rem; }
+.tree-view__legend-controls { display: flex; align-items: center; gap: .35rem; }
+.tree-view__legend-toggle, .tree-view__legend-reset { padding: .15rem .4rem; border: 1px solid var(--color-border); border-radius: .25rem; background: var(--color-surface); color: var(--color-primary); font: inherit; font-size: .7rem; cursor: pointer; white-space: nowrap; }
+.tree-view__legend-toggle:hover, .tree-view__legend-reset:hover { background: var(--color-muted-surface); }
+.tree-view__legend-list { display: grid; gap: .25rem; margin: 0; padding: 0; list-style: none; }
+.tree-view__legend-item { display: flex; width: 100%; align-items: center; gap: .5rem; padding: .28rem .4rem; border: 1px solid transparent; border-radius: .3rem; background: transparent; color: var(--color-text); font: inherit; font-size: .74rem; text-align: left; cursor: pointer; transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease; }
+.tree-view__legend-item:hover { border-color: var(--color-border); background: var(--color-muted-surface); }
+.tree-view__legend-item.is-highlighted { border-color: var(--color-primary); background: color-mix(in srgb, var(--color-primary) 12%, var(--color-surface)); }
+.tree-view__legend-item.is-hidden { opacity: .45; color: var(--color-muted); text-decoration: line-through; }
+.tree-view__legend-list svg { flex: 0 0 auto; display: block; }
 .tree-view__canvas-actions { position: absolute; z-index: 2; bottom: 1.35rem; left: 1.25rem; display: flex; overflow: hidden; border: 1px solid var(--color-border); border-radius: .35rem; background: var(--color-card); box-shadow: var(--shadow-sm); }
-.tree-view__canvas-actions button { display: grid; width: 2.8rem; height: 2.8rem; place-items: center; border: 0; border-right: 1px solid var(--color-border); background: transparent; color: var(--color-text-soft); cursor: pointer; }
+.tree-view__canvas-actions button { display: grid; width: 2.8rem; height: 2.8rem; place-items: center; border: 0; border-right: 1px solid var(--color-border); background: transparent; color: var(--color-text); cursor: pointer; }
 .tree-view__canvas-actions button:last-child { border-right: 0; }
 .tree-view__canvas-actions button:hover { background: var(--color-muted-surface); }
 @keyframes spin { to { transform: rotate(1turn); } }

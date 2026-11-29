@@ -10,12 +10,20 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::core::error::{CoreError, CoreResult};
-use crate::core::project::{NewProject, ProjectPatch, ProjectRecord};
+use crate::core::project::{validate_display_style, NewProject, ProjectPatch, ProjectRecord};
+use crate::core::relation_type::{
+    builtin_relation_type_preset, normalize_and_validate_relation_type,
+    normalize_relation_type_name, publication_plan_references_relation_type, sort_relation_types,
+    PresetImportResult, RelationType, RelationTypeUsage,
+};
 use crate::project_format::{ProjectData, PROJECT_COLLECTIONS};
 
 const INITIAL_MIGRATION: &str = include_str!("../../migrations/0001_initial.sql");
 const PUBLICATION_MIGRATION: &str = include_str!("../../migrations/0006_publication_plans.sql");
-pub const CURRENT_SCHEMA_VERSION: i64 = 6;
+const RELATION_TYPES_MIGRATION: &str = include_str!("../../migrations/0007_relation_types.sql");
+const PROJECT_DISPLAY_STYLE_MIGRATION: &str =
+    include_str!("../../migrations/0008_project_display_style.sql");
+pub const CURRENT_SCHEMA_VERSION: i64 = 8;
 pub const NORMALIZED_STATE_VERSION: u64 = 2;
 
 const LEGACY_TABLES: [&str; 23] = [
@@ -44,12 +52,13 @@ const LEGACY_TABLES: [&str; 23] = [
     "snapshot_payloads",
 ];
 
-const ENTITY_COLLECTIONS: [(&str, &str); 13] = [
+const ENTITY_COLLECTIONS: [(&str, &str); 14] = [
     ("people", "people"),
     ("organizations", "organizations"),
     ("careers", "careers"),
     ("personTitles", "person_titles"),
     ("relationships", "relationships"),
+    ("relationTypes", "relation_types"),
     ("events", "events"),
     ("places", "places"),
     ("sources", "sources"),
@@ -81,6 +90,7 @@ pub enum Resource {
     Career,
     Title,
     Relationship,
+    RelationType,
     Event,
     Place,
     Source,
@@ -96,6 +106,7 @@ impl Resource {
             Self::Career => "career",
             Self::Title => "title",
             Self::Relationship => "relationship",
+            Self::RelationType => "relation-type",
             Self::Event => "event",
             Self::Place => "place",
             Self::Source => "source",
@@ -111,6 +122,7 @@ impl Resource {
             "career" => Some(Self::Career),
             "title" => Some(Self::Title),
             "relationship" => Some(Self::Relationship),
+            "relation-type" | "relationType" => Some(Self::RelationType),
             "event" => Some(Self::Event),
             "place" => Some(Self::Place),
             "source" => Some(Self::Source),
@@ -127,6 +139,7 @@ impl Resource {
             Self::Career => "careers",
             Self::Title => "person_titles",
             Self::Relationship => "relationships",
+            Self::RelationType => "relation_types",
             Self::Event => "events",
             Self::Place => "places",
             Self::Source => "sources",
@@ -181,6 +194,9 @@ impl Storage {
         if version == 0 {
             self.connection.execute_batch(INITIAL_MIGRATION)?;
             self.connection.execute_batch(PUBLICATION_MIGRATION)?;
+            self.connection.execute_batch(RELATION_TYPES_MIGRATION)?;
+            self.connection
+                .execute_batch(PROJECT_DISPLAY_STYLE_MIGRATION)?;
             return Ok(());
         }
         if self.table_exists("branchloom_metadata")? {
@@ -198,7 +214,15 @@ impl Storage {
                         CASE WHEN EXISTS(SELECT 1 FROM projects) THEN '1' ELSE '0' END",
                 [],
             )?;
-            transaction.execute_batch(PUBLICATION_MIGRATION)?;
+            if version < 6 {
+                transaction.execute_batch(PUBLICATION_MIGRATION)?;
+            }
+            if version < 7 {
+                transaction.execute_batch(RELATION_TYPES_MIGRATION)?;
+            }
+            if version < 8 {
+                transaction.execute_batch(PROJECT_DISPLAY_STYLE_MIGRATION)?;
+            }
             transaction.commit()?;
             return Ok(());
         }
@@ -290,6 +314,8 @@ impl Storage {
             }
             transaction.execute_batch(INITIAL_MIGRATION)?;
             transaction.execute_batch(PUBLICATION_MIGRATION)?;
+            transaction.execute_batch(RELATION_TYPES_MIGRATION)?;
+            transaction.execute_batch(PROJECT_DISPLAY_STYLE_MIGRATION)?;
             if let Some((state, payloads)) = parsed_state.as_ref() {
                 insert_normalized_state(&transaction, state, payloads)?;
                 mark_state_initialized(&transaction)?;
@@ -373,6 +399,7 @@ impl Storage {
             last_backup_at: None,
             backup_schedule: "weekly".to_owned(),
             publication_plans: Vec::new(),
+            display_style: None,
         };
         let data_json = serde_json::to_string(&project)?;
         let transaction = self
@@ -446,7 +473,7 @@ impl Storage {
         for (key, value) in patch {
             match key.as_str() {
                 "name" | "description" | "defaultPersonId" | "backupSchedule"
-                | "publicationPlans" => {
+                | "publicationPlans" | "displayStyle" => {
                     if value.is_null() {
                         object.remove(key);
                     } else {
@@ -462,6 +489,7 @@ impl Storage {
             }
         }
         crate::publication::plan::validate_plans(project.get("publicationPlans"))?;
+        validate_display_style(project.get("displayStyle"))?;
         let name = require_name(
             project
                 .get("name")
@@ -513,7 +541,7 @@ impl Storage {
             params![
                 project_record.name,
                 project_record.description,
-                serde_json::to_string(&project)?,
+                serde_json::to_string(&project_record)?,
                 project_record.updated_at,
                 id,
             ],
@@ -536,6 +564,10 @@ impl Storage {
         let mut project = load_project(&transaction, id)?;
         project.name = require_name(patch.name)?;
         project.description = patch.description.trim().to_owned();
+        if let Some(display_style) = patch.display_style {
+            display_style.validate()?;
+            project.display_style = Some(display_style);
+        }
         project.updated_at = utc_timestamp()?;
         let data_json = serde_json::to_string(&project)?;
         transaction.execute(
@@ -904,8 +936,10 @@ impl Storage {
             let table = match change.collection {
                 "projects" if change.id == *project_id && change.after.is_some() => "projects",
                 "people" | "organizations" | "careers" | "personTitles" | "relationships"
-                | "events" | "places" | "sources" | "citations" | "attachments"
-                | "attachmentLinks" | "issues" => collection_table(change.collection),
+                | "relationTypes" | "events" | "places" | "sources" | "citations"
+                | "attachments" | "attachmentLinks" | "issues" => {
+                    collection_table(change.collection)
+                }
                 _ => {
                     return Err(CoreError::Validation(format!(
                         "unsupported desktop change in collection: {}",
@@ -1605,6 +1639,355 @@ impl Storage {
         })
         .collect()
     }
+
+    pub fn list_relation_types(&self, project_id: &str) -> CoreResult<Vec<RelationType>> {
+        self.get_project(project_id)?;
+        let mut items = load_project_relation_types(&self.connection, project_id)?;
+        sort_relation_types(&mut items);
+        Ok(items)
+    }
+
+    pub fn get_relation_type(
+        &self,
+        project_id: &str,
+        relation_type_id: &str,
+    ) -> CoreResult<Option<RelationType>> {
+        self.get_project(project_id)?;
+        let Some(raw) = self
+            .connection
+            .query_row(
+                "SELECT data_json FROM relation_types WHERE id = ?1 AND project_id = ?2",
+                params![relation_type_id, project_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_str(&raw)?))
+    }
+
+    pub fn get_relation_type_usage(
+        &self,
+        project_id: &str,
+        relation_type_id: &str,
+    ) -> CoreResult<RelationTypeUsage> {
+        let project = load_project(&self.connection, project_id)?;
+        let exists = self
+            .connection
+            .query_row(
+                "SELECT 1 FROM relation_types WHERE id = ?1 AND project_id = ?2",
+                params![relation_type_id, project_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !exists {
+            return Err(CoreError::NotFound {
+                entity: "relation-type",
+                id: relation_type_id.to_owned(),
+            });
+        }
+        let relationship_ids =
+            referencing_relationship_ids(&self.connection, project_id, relation_type_id)?;
+        let publication_plans = project
+            .publication_plans
+            .iter()
+            .filter(|plan| publication_plan_references_relation_type(plan, relation_type_id))
+            .count();
+        Ok(RelationTypeUsage {
+            relationships: relationship_ids.len(),
+            publication_plans,
+        })
+    }
+
+    pub fn save_relation_type_with_change_set(
+        &mut self,
+        mut relation_type: RelationType,
+        expected_revision: Option<i64>,
+        source: &str,
+    ) -> CoreResult<(RelationType, String)> {
+        if relation_type.project_id.trim().is_empty() {
+            return Err(CoreError::Validation(
+                "relationType.projectId must not be empty".to_owned(),
+            ));
+        }
+        normalize_and_validate_relation_type(&mut relation_type)?;
+        if relation_type.id.trim().is_empty() {
+            relation_type.id = Uuid::new_v4().to_string();
+        }
+        let timestamp = utc_timestamp()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_expected_revision(&transaction, expected_revision)?;
+        load_project(&transaction, &relation_type.project_id)?;
+
+        let existing = record_json(&transaction, Resource::RelationType, &relation_type.id)?;
+        if let Some(existing_value) = &existing {
+            let existing_rt: RelationType = serde_json::from_value(existing_value.clone())?;
+            if existing_rt.project_id != relation_type.project_id {
+                return Err(CoreError::Validation(
+                    "relation-type cannot move between projects".to_owned(),
+                ));
+            }
+            if existing_rt.topology != relation_type.topology
+                || existing_rt.direction != relation_type.direction
+            {
+                let refs = referencing_relationship_ids(
+                    &transaction,
+                    &relation_type.project_id,
+                    &relation_type.id,
+                )?;
+                if !refs.is_empty() {
+                    return Err(CoreError::Validation(format!(
+                        "cannot modify topology or direction of relation type {} while referenced by {} active relationship(s)",
+                        relation_type.id,
+                        refs.len()
+                    )));
+                }
+            }
+            if !existing_rt.created_at.is_empty() {
+                relation_type.created_at = existing_rt.created_at;
+            }
+        }
+        if relation_type.created_at.is_empty() {
+            relation_type.created_at = timestamp.clone();
+        }
+        relation_type.updated_at = timestamp.clone();
+
+        let normalized_name = normalize_relation_type_name(&relation_type.name);
+        let project_types = load_project_relation_types(&transaction, &relation_type.project_id)?;
+        if project_types.iter().any(|candidate| {
+            candidate.id != relation_type.id
+                && candidate.topology == relation_type.topology
+                && normalize_relation_type_name(&candidate.name) == normalized_name
+        }) {
+            return Err(CoreError::Validation(format!(
+                "duplicate relation type name '{}' for topology '{}'",
+                relation_type.name,
+                relation_type.topology.as_str()
+            )));
+        }
+
+        let after_value = serde_json::to_value(&relation_type)?;
+        let data_json = serde_json::to_string(&after_value)?;
+        transaction.execute(
+            "INSERT INTO relation_types(id, project_id, data_json, revision, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                project_id = excluded.project_id,
+                data_json = excluded.data_json,
+                revision = relation_types.revision + 1,
+                updated_at = excluded.updated_at",
+            params![
+                relation_type.id,
+                relation_type.project_id,
+                data_json,
+                relation_type.created_at,
+                relation_type.updated_at
+            ],
+        )?;
+        let action = if existing.is_some() {
+            "update"
+        } else {
+            "create"
+        };
+        let change_set_id = insert_change_set(
+            &transaction,
+            Resource::RelationType,
+            &relation_type.id,
+            &relation_type.project_id,
+            action,
+            existing.as_ref(),
+            Some(&after_value),
+            source,
+            true,
+            &timestamp,
+        )?;
+        bump_data_revision(&transaction)?;
+        transaction.commit()?;
+        Ok((relation_type, change_set_id))
+    }
+
+    pub fn delete_relation_type_with_change_set(
+        &mut self,
+        project_id: &str,
+        relation_type_id: &str,
+        expected_revision: Option<i64>,
+        source: &str,
+    ) -> CoreResult<String> {
+        let timestamp = utc_timestamp()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_expected_revision(&transaction, expected_revision)?;
+        let project = load_project(&transaction, project_id)?;
+        let before = record_json(&transaction, Resource::RelationType, relation_type_id)?
+            .ok_or_else(|| CoreError::NotFound {
+                entity: "relation-type",
+                id: relation_type_id.to_owned(),
+            })?;
+        let existing_project = required_string(&before, "projectId")?;
+        if existing_project != project_id {
+            return Err(CoreError::Validation(format!(
+                "relation-type {relation_type_id} belongs to project {existing_project}, not {project_id}"
+            )));
+        }
+        let relationship_ids =
+            referencing_relationship_ids(&transaction, project_id, relation_type_id)?;
+        let publication_plans = project
+            .publication_plans
+            .iter()
+            .filter(|plan| publication_plan_references_relation_type(plan, relation_type_id))
+            .count();
+        if !relationship_ids.is_empty() {
+            return Err(CoreError::RelationTypeInUse {
+                id: relation_type_id.to_owned(),
+                relationships: relationship_ids.len(),
+                publication_plans,
+                relationship_ids,
+            });
+        }
+        transaction.execute(
+            "DELETE FROM relation_types WHERE id = ?1",
+            [relation_type_id],
+        )?;
+        let change_set_id = insert_change_set(
+            &transaction,
+            Resource::RelationType,
+            relation_type_id,
+            project_id,
+            "delete",
+            Some(&before),
+            None,
+            source,
+            false,
+            &timestamp,
+        )?;
+        bump_data_revision(&transaction)?;
+        transaction.commit()?;
+        Ok(change_set_id)
+    }
+
+    pub fn import_relation_type_preset_with_change_set(
+        &mut self,
+        project_id: &str,
+        preset_key: &str,
+        expected_revision: Option<i64>,
+        source: &str,
+    ) -> CoreResult<(PresetImportResult, String)> {
+        if !matches!(source, "desktop" | "cli") {
+            return Err(CoreError::Validation(format!(
+                "unsupported change-set source: {source}"
+            )));
+        }
+        let preset_items = builtin_relation_type_preset(preset_key)?;
+        let timestamp = utc_timestamp()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_expected_revision(&transaction, expected_revision)?;
+        load_project(&transaction, project_id)?;
+
+        let existing_types = load_project_relation_types(&transaction, project_id)?;
+        let mut existing_keys = existing_types
+            .iter()
+            .map(|rt| (rt.topology, normalize_relation_type_name(&rt.name)))
+            .collect::<BTreeSet<_>>();
+
+        let mut created = Vec::new();
+        let mut skipped_names = Vec::new();
+        for item in preset_items {
+            let key = (item.topology, normalize_relation_type_name(item.name));
+            if existing_keys.contains(&key) {
+                skipped_names.push(item.name.to_owned());
+                continue;
+            }
+            let mut rt = RelationType {
+                id: Uuid::new_v4().to_string(),
+                project_id: project_id.to_owned(),
+                topology: item.topology,
+                name: item.name.to_owned(),
+                direction: item.direction,
+                from_role: item.from_role.to_owned(),
+                to_role: item.to_role.to_owned(),
+                line_style: item.line_style,
+                color_token: item.color_token,
+                description: item.description.to_owned(),
+                sort_order: item.sort_order,
+                created_at: timestamp.clone(),
+                updated_at: timestamp.clone(),
+            };
+            normalize_and_validate_relation_type(&mut rt)?;
+            let data_json = serde_json::to_string(&rt)?;
+            transaction.execute(
+                "INSERT INTO relation_types(id, project_id, data_json, revision, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+                params![rt.id, rt.project_id, data_json, rt.created_at, rt.updated_at],
+            )?;
+            existing_keys.insert(key);
+            created.push(rt);
+        }
+        sort_relation_types(&mut created);
+
+        let change_set_id = Uuid::new_v4().to_string();
+        let affected = created
+            .iter()
+            .map(|rt| {
+                json!({
+                    "resource": Resource::RelationType.as_str(),
+                    "id": rt.id,
+                    "action": "create",
+                })
+            })
+            .collect::<Vec<_>>();
+        let summary = json!({
+            "target": { "resource": "project", "id": project_id },
+            "presetKey": preset_key,
+            "affected": affected,
+            "skippedNames": skipped_names,
+            "cascade": [],
+            "warnings": [],
+        });
+        transaction.execute(
+            "INSERT INTO change_sets(
+                id, project_id, source, operation, created_at, revertible, summary_json
+             ) VALUES (?1, ?2, ?3, 'relation-type.import-preset', ?4, 1, ?5)",
+            params![
+                change_set_id,
+                project_id,
+                source,
+                timestamp,
+                serde_json::to_string(&summary)?,
+            ],
+        )?;
+        for rt in &created {
+            transaction.execute(
+                "INSERT INTO change_items(
+                    id, change_set_id, entity_type, entity_id, action, before_json, after_json
+                 ) VALUES (?1, ?2, ?3, ?4, 'create', NULL, ?5)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    change_set_id,
+                    Resource::RelationType.as_str(),
+                    rt.id,
+                    serde_json::to_string(rt)?,
+                ],
+            )?;
+        }
+        if !created.is_empty() {
+            bump_data_revision(&transaction)?;
+        }
+        transaction.commit()?;
+        Ok((
+            PresetImportResult {
+                created,
+                skipped_names,
+            },
+            change_set_id,
+        ))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1642,12 +2025,13 @@ impl RecordDeletePlan {
     }
 }
 
-const DELETE_PLAN_TABLES: [(&str, &str); 12] = [
+const DELETE_PLAN_TABLES: [(&str, &str); 13] = [
     ("people", "person"),
     ("organizations", "organization"),
     ("careers", "career"),
     ("person_titles", "title"),
     ("relationships", "relationship"),
+    ("relation_types", "relation-type"),
     ("events", "event"),
     ("places", "place"),
     ("sources", "source"),
@@ -1661,6 +2045,7 @@ fn collection_name(table: &str) -> &str {
     match table {
         "person_titles" => "personTitles",
         "attachment_links" => "attachmentLinks",
+        "relation_types" => "relationTypes",
         other => other,
     }
 }
@@ -1684,6 +2069,24 @@ fn plan_record_deletion(
     let target: Value = serde_json::from_str(&target)?;
     let project_id = required_string(&target, "projectId")?.to_owned();
     let target_type = resource.as_str();
+
+    if resource == Resource::RelationType {
+        let relationship_ids = referencing_relationship_ids(connection, &project_id, id)?;
+        if !relationship_ids.is_empty() {
+            let project = load_project(connection, &project_id)?;
+            let publication_plans = project
+                .publication_plans
+                .iter()
+                .filter(|plan| publication_plan_references_relation_type(plan, id))
+                .count();
+            return Err(CoreError::RelationTypeInUse {
+                id: id.to_owned(),
+                relationships: relationship_ids.len(),
+                publication_plans,
+                relationship_ids,
+            });
+        }
+    }
 
     let mut records = BTreeMap::<(&'static str, String), Value>::new();
     for (table, entity_type) in DELETE_PLAN_TABLES {
@@ -2240,6 +2643,9 @@ fn parse_state_payload(
         )));
     }
     for (collection, _) in ENTITY_COLLECTIONS {
+        if collection == "relationTypes" && state.get(collection).is_none() {
+            continue;
+        }
         required_array(&state, collection)?;
     }
     required_array(&state, "projects")?;
@@ -2261,7 +2667,12 @@ fn insert_normalized_state(
         insert_project_json(transaction, project)?;
     }
     for (collection, table) in ENTITY_COLLECTIONS {
-        for entity in required_array(state, collection)? {
+        let entities = if collection == "relationTypes" && state.get(collection).is_none() {
+            &[][..]
+        } else {
+            required_array(state, collection)?.as_slice()
+        };
+        for entity in entities {
             insert_entity_json(transaction, table, entity)?;
         }
     }
@@ -2288,7 +2699,11 @@ fn synchronize_normalized_state(
         upsert_project_json(transaction, project)?;
     }
     for (collection, table) in ENTITY_COLLECTIONS {
-        let entities = required_array(state, collection)?;
+        let entities = if collection == "relationTypes" && state.get(collection).is_none() {
+            &[][..]
+        } else {
+            required_array(state, collection)?.as_slice()
+        };
         delete_missing_rows(transaction, table, entities)?;
         for entity in entities {
             upsert_entity_json(transaction, table, entity)?;
@@ -2351,6 +2766,41 @@ fn required_array<'a>(state: &'a Value, key: &str) -> CoreResult<&'a Vec<Value>>
         .ok_or_else(|| CoreError::Validation(format!("{key} must be an array")))
 }
 
+fn load_project_relation_types(
+    connection: &Connection,
+    project_id: &str,
+) -> CoreResult<Vec<RelationType>> {
+    let mut statement = connection
+        .prepare("SELECT data_json FROM relation_types WHERE project_id = ?1 ORDER BY id")?;
+    let rows = statement.query_map([project_id], |row| row.get::<_, String>(0))?;
+    rows.map(|row| {
+        let value = row?;
+        serde_json::from_str(&value).map_err(CoreError::from)
+    })
+    .collect()
+}
+
+fn referencing_relationship_ids(
+    connection: &Connection,
+    project_id: &str,
+    relation_type_id: &str,
+) -> CoreResult<Vec<String>> {
+    let mut statement = connection
+        .prepare("SELECT id, data_json FROM relationships WHERE project_id = ?1 ORDER BY id")?;
+    let rows = statement.query_map([project_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut ids = Vec::new();
+    for row in rows {
+        let (id, raw) = row?;
+        let value: Value = serde_json::from_str(&raw)?;
+        if value.get("relationTypeId").and_then(Value::as_str) == Some(relation_type_id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
 fn collection_table(collection: &str) -> &'static str {
     match collection {
         "people" => "people",
@@ -2358,6 +2808,7 @@ fn collection_table(collection: &str) -> &'static str {
         "careers" => "careers",
         "personTitles" => "person_titles",
         "relationships" => "relationships",
+        "relationTypes" => "relation_types",
         "events" => "events",
         "places" => "places",
         "sources" => "sources",
@@ -2371,6 +2822,7 @@ fn collection_table(collection: &str) -> &'static str {
 
 fn insert_project_json(transaction: &Transaction<'_>, value: &Value) -> CoreResult<()> {
     crate::publication::plan::validate_plans(value.get("publicationPlans"))?;
+    validate_display_style(value.get("displayStyle"))?;
     let id = required_string(value, "id")?;
     let name = required_string(value, "name")?;
     let description = value
@@ -2397,6 +2849,7 @@ fn insert_project_json(transaction: &Transaction<'_>, value: &Value) -> CoreResu
 
 fn upsert_project_json(transaction: &Transaction<'_>, value: &Value) -> CoreResult<()> {
     crate::publication::plan::validate_plans(value.get("publicationPlans"))?;
+    validate_display_style(value.get("displayStyle"))?;
     let id = required_string(value, "id")?;
     let name = required_string(value, "name")?;
     let description = value
@@ -2557,6 +3010,7 @@ mod tests {
                 ProjectPatch {
                     name: "林氏家族档案".to_owned(),
                     description: "整理中".to_owned(),
+                    display_style: None,
                 },
             )
             .expect("rename project");
@@ -3109,6 +3563,180 @@ mod tests {
                 .expect("count preserved rows");
             assert_eq!(count, 1, "{table} must be preserved");
         }
+    }
+
+    #[test]
+    fn upgrades_schema_six_database_to_seven_with_relation_types_table() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("schema6.sqlite3");
+        {
+            let conn = Connection::open(&path).expect("create schema 6 sqlite");
+            conn.pragma_update(None, "foreign_keys", true).unwrap();
+            conn.execute_batch(INITIAL_MIGRATION)
+                .expect("apply initial migration");
+            conn.execute_batch(PUBLICATION_MIGRATION)
+                .expect("apply schema 6 migration");
+            conn.execute(
+                "INSERT INTO projects(id, name, description, data_json, revision, created_at, updated_at)
+                 VALUES ('project-v6', '旧版项目', '', ?1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [json!({
+                    "id": "project-v6",
+                    "name": "旧版项目",
+                    "description": "",
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "updatedAt": "2026-01-01T00:00:00Z",
+                    "backupSchedule": "weekly"
+                }).to_string()],
+            )
+            .expect("seed schema 6 project");
+            let version: i64 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .expect("read schema 6 version");
+            assert_eq!(version, 6);
+            let rt_table_exists: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'relation_types'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("check relation_types absent");
+            assert_eq!(rt_table_exists, 0);
+        }
+
+        let mut storage = Storage::open(&path).expect("upgrade schema 6 to current");
+        assert_eq!(
+            storage.schema_version().expect("version"),
+            CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(
+            storage
+                .get_project("project-v6")
+                .expect("preserved project")
+                .name,
+            "旧版项目"
+        );
+        let (imported, _) = storage
+            .import_relation_type_preset_with_change_set(
+                "project-v6",
+                "general-clan",
+                None,
+                "desktop",
+            )
+            .expect("import presets after upgrade");
+        assert!(!imported.created.is_empty());
+        assert_eq!(
+            storage
+                .list_relation_types("project-v6")
+                .expect("list")
+                .len(),
+            imported.created.len()
+        );
+    }
+
+    #[test]
+    fn upgrades_schema_seven_database_to_eight_and_persists_validates_display_style() {
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("schema7.sqlite3");
+        {
+            let conn = Connection::open(&path).expect("create schema 7 sqlite");
+            conn.pragma_update(None, "foreign_keys", true).unwrap();
+            conn.execute_batch(INITIAL_MIGRATION)
+                .expect("apply initial migration");
+            conn.execute_batch(PUBLICATION_MIGRATION)
+                .expect("apply schema 6 migration");
+            conn.execute_batch(RELATION_TYPES_MIGRATION)
+                .expect("apply schema 7 migration");
+            conn.execute(
+                "INSERT INTO projects(id, name, description, data_json, revision, created_at, updated_at)
+                 VALUES ('project-v7', '七版项目', '', ?1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [json!({
+                    "id": "project-v7",
+                    "name": "七版项目",
+                    "description": "",
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "updatedAt": "2026-01-01T00:00:00Z",
+                    "backupSchedule": "weekly"
+                }).to_string()],
+            )
+            .expect("seed schema 7 project");
+            let version: i64 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .expect("read schema 7 version");
+            assert_eq!(version, 7);
+        }
+
+        let mut storage = Storage::open(&path).expect("upgrade schema 7 to 8");
+        assert_eq!(storage.schema_version().expect("version"), 8);
+        let format_flag: String = storage
+            .connection
+            .query_row(
+                "SELECT value FROM branchloom_metadata WHERE key = 'project_display_style_format'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("metadata flag");
+        assert_eq!(format_flag, "1");
+
+        let preserved = storage
+            .get_project("project-v7")
+            .expect("load upgraded project");
+        assert_eq!(preserved.display_style, None);
+
+        let rev = storage.data_revision().expect("read revision");
+        let updated = storage
+            .update_project_value_if_revision(
+                "project-v7",
+                &json!({
+                    "displayStyle": {
+                        "theme": "obsidian",
+                        "edgeRouting": "bezier"
+                    }
+                }),
+                rev,
+            )
+            .expect("persist displayStyle");
+        assert_eq!(
+            updated.display_style,
+            Some(crate::core::project::ProjectDisplayStyle {
+                theme: "obsidian".to_owned(),
+                edge_routing: Some("bezier".to_owned()),
+            })
+        );
+
+        let rev = storage.data_revision().expect("read revision");
+        assert!(matches!(
+            storage.update_project_value_if_revision(
+                "project-v7",
+                &json!({ "displayStyle": { "theme": "invalid-theme" } }),
+                rev,
+            ),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            storage.update_project_value_if_revision(
+                "project-v7",
+                &json!({ "displayStyle": { "theme": "studio", "edgeRouting": "diagonal" } }),
+                rev,
+            ),
+            Err(CoreError::Validation(_))
+        ));
+
+        let cleared = storage
+            .update_project_value_if_revision(
+                "project-v7",
+                &json!({ "displayStyle": Value::Null }),
+                rev,
+            )
+            .expect("clear displayStyle");
+        assert_eq!(cleared.display_style, None);
+
+        // synchronize_normalized_state also rejects invalid displayStyle.
+        let mut bad_state = test_state();
+        bad_state["projects"][0]["displayStyle"] = json!({ "theme": "bogus" });
+        assert!(matches!(
+            storage.synchronize_normalized_state(&bad_state.to_string(), "{}"),
+            Err(CoreError::Validation(_))
+        ));
     }
 
     fn test_state() -> Value {

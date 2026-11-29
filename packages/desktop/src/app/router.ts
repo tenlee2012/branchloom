@@ -95,6 +95,22 @@ const routes: RouteRecordRaw[] = [
         },
       },
       {
+        path: 'manage/relation-types',
+        name: 'project-relation-types',
+        component: () => import('../features/relationships/views/RelationTypesView.vue'),
+        meta: {
+          title: '关系类型',
+          eyebrow: '项目管理',
+          workspaceMode: 'management',
+          refreshInPlace: true,
+          parent: {
+            name: 'project-overview',
+            label: '返回项目管理',
+            inheritParams: ['projectId'],
+          },
+        },
+      },
+      {
         path: 'publication',
         redirect: { name: 'project-publication' },
       },

@@ -9,7 +9,30 @@ import BaseSelectControl from '../../../design-system/BaseSelectControl.vue'
 import ProjectManagementTabs from '../../../app/components/ProjectManagementTabs.vue'
 import { useBranchloomRepository } from '../../../shared/repository/injection'
 import { NATIVE_STATE_REFRESHED_EVENT } from '../../../shared/repository/TauriRepository'
-import { chapterLabels, fieldLabels, newPublicationPlan, type PublicationPlan, type PublicationFormat, type PublicationChapter, type PublicationContext, type PublicationStatus, type PublicationReport } from '../../../shared/domain/publication'
+import {
+  PUBLICATION_PARENT_TYPES,
+  associationDisplayLabels,
+  associationModeLabels,
+  chapterLabels,
+  chartLayoutLabels,
+  colorModeLabels,
+  effectiveAssociationDisplay,
+  fieldLabels,
+  newPublicationPlan,
+  normalizePublicationPlan,
+  publicationParentTypeLabels,
+  type PublicationAssociationDisplay,
+  type PublicationAssociationMode,
+  type PublicationChapter,
+  type PublicationChartLayout,
+  type PublicationColorMode,
+  type PublicationContext,
+  type PublicationFormat,
+  type PublicationPlan,
+  type PublicationReport,
+  type PublicationStatus,
+} from '../../../shared/domain/publication'
+import { relationTopologyLabels, sortRelationTypes } from '../../../shared/domain/relationTypes'
 import { useNotificationsStore } from '../../../app/stores/notifications'
 import PersonPicker from '../components/PersonPicker.vue'
 import PdfPreview from '../components/PdfPreview.vue'
@@ -41,6 +64,15 @@ const reportPage = ref(1)
 const reportQuery = ref('')
 const personNames = computed(() => new Map(context.value?.people.map((person) => [person.id, person.names.find((name) => name.primary)?.value ?? person.names[0]?.value ?? person.id]) ?? []))
 const savedPlans = computed(() => context.value?.project.publicationPlans ?? [])
+const projectRelationTypes = computed(() => sortRelationTypes(context.value?.relationTypes ?? []))
+const associationRelationTypes = computed(() => projectRelationTypes.value.filter((item) => item.topology === 'association'))
+const showChartSettings = computed(() => Boolean(plan.value && (plan.value.format === 'chart' || plan.value.chapters.includes('tree'))))
+const currentEffectiveAssociationDisplay = computed<PublicationAssociationDisplay>(() => (
+  plan.value ? effectiveAssociationDisplay(plan.value.format, plan.value.chart.associationDisplay) : 'linesAndCards'
+))
+const showChartBiographiesFallback = computed(() => Boolean(
+  plan.value && plan.value.format === 'chart' && plan.value.chart.associationDisplay === 'biographiesOnly',
+))
 const dirty = computed(() => Boolean(plan.value && JSON.stringify(plan.value) !== original.value))
 const running = computed(() => starting.value || status.value?.state === 'running')
 const stale = computed(() => Boolean(jobId.value && (status.value?.stale || JSON.stringify(plan.value) !== generated.value)))
@@ -78,6 +110,46 @@ async function release() {
   report.value = undefined
   if (old) await repository.publication({ operation: 'release', projectId: scope, jobId: old }).catch(() => {})
 }
+function hydratePlan(raw: PublicationPlan): PublicationPlan {
+  const normalized = normalizePublicationPlan(structuredClone(raw))
+  if (raw.chart.associationDisplay) normalized.chart.associationDisplay = raw.chart.associationDisplay
+  return normalized
+}
+function toggleCustomRelationType(relationTypeId: string, enabled: boolean) {
+  if (!plan.value) return
+  const current = plan.value.scope.customRelationTypeIds ?? []
+  plan.value.scope.customRelationTypeIds = enabled
+    ? (current.includes(relationTypeId) ? current : [...current, relationTypeId])
+    : current.filter((id) => id !== relationTypeId)
+}
+function toggleAssociationLineType(relationTypeId: string, enabled: boolean) {
+  if (!plan.value) return
+  const current = plan.value.chart.associationLineTypeIds ?? []
+  plan.value.chart.associationLineTypeIds = enabled
+    ? (current.includes(relationTypeId) ? current : [...current, relationTypeId])
+    : current.filter((id) => id !== relationTypeId)
+}
+function setAssociationMode(mode: PublicationAssociationMode) {
+  if (!plan.value) return
+  plan.value.scope.associationMode = mode
+}
+function setChartLayout(layout: PublicationChartLayout) {
+  if (!plan.value) return
+  plan.value.chart.layout = layout
+}
+function setAssociationDisplay(display: PublicationAssociationDisplay) {
+  if (!plan.value) return
+  plan.value.chart.associationDisplay = display
+}
+function setColorMode(mode: PublicationColorMode) {
+  if (!plan.value) return
+  plan.value.chart.colorMode = mode
+}
+function setShowEdgeLabels(enabled: boolean) {
+  if (!plan.value) return
+  plan.value.chart.showEdgeLabels = enabled
+}
+
 let statusScope = projectId.value
 async function load(reset = false) {
   const version = ++loadVersion
@@ -88,14 +160,14 @@ async function load(reset = false) {
     if (disposed || version !== loadVersion) return
     context.value = result
     if (reset || !plan.value) {
-      plan.value = structuredClone(result.project.publicationPlans?.[0] ?? newPublicationPlan(result.project.name))
+      plan.value = hydratePlan(result.project.publicationPlans?.[0] ?? newPublicationPlan(result.project.name))
       original.value = JSON.stringify(plan.value)
       planRevision.value = result.revision
     } else if (!dirty.value && !saving.value) {
       const current = result.project.publicationPlans?.find((item) => item.id === plan.value?.id)
       if (current) {
-        plan.value = structuredClone(current)
-        original.value = JSON.stringify(current)
+        plan.value = hydratePlan(current)
+        original.value = JSON.stringify(plan.value)
         planRevision.value = result.revision
       }
     }
@@ -113,13 +185,15 @@ async function choosePlan(id: string) {
   const chosen = savedPlans.value.find((item) => item.id === id)
   if (!chosen) return
   await release()
-  plan.value = structuredClone(chosen)
+  plan.value = hydratePlan(chosen)
   original.value = JSON.stringify(plan.value)
   planRevision.value = context.value?.revision ?? 0
 }
 async function createPlan(copy = false) {
   if (!copy && dirty.value && !await ask(t('新建编印方案？'), t('当前修改尚未保存。选择“放弃修改”后新建方案。'))) return
-  const next = copy && plan.value ? { ...structuredClone(JSON.parse(JSON.stringify(plan.value)) as PublicationPlan), id: crypto.randomUUID(), name: t('{0}（副本）', [plan.value.name]) } : newPublicationPlan(context.value?.project.name ?? t('族谱'))
+  const next = copy && plan.value
+    ? hydratePlan({ ...structuredClone(JSON.parse(JSON.stringify(plan.value)) as PublicationPlan), id: crypto.randomUUID(), name: t('{0}（副本）', [plan.value.name]) })
+    : hydratePlan(newPublicationPlan(context.value?.project.name ?? t('族谱')))
   await release()
   plan.value = next
   original.value = ''
@@ -290,8 +364,65 @@ function attachmentName(id: string) { return context.value?.attachments.find((a)
             <PersonPicker v-if="plan.scope.mode !== 'all'" v-model="plan.scope.roots" :people="context.people" :label="t('起始人物（可多选）')" />
             <div class="publication__pair"><label>{{ t('代数（空为不限）') }}<input :value="plan.scope.generations ?? ''" type="number" min="1" :disabled="plan.scope.mode === 'all'" @input="plan.scope.generations = ($event.target as HTMLInputElement).value === '' ? null : Number(($event.target as HTMLInputElement).value)" /></label><label>{{ t('起始世数') }}<input v-model.number="plan.scope.startGeneration" type="number" /></label></div>
             <label class="publication__check"><input v-model="plan.scope.partners" type="checkbox" :disabled="plan.scope.mode === 'all'" />{{ t('包含直接伴侣') }}</label>
-            <fieldset class="publication__checks"><legend>{{ t('亲子关系') }}</legend><label v-for="(label, key) in { biological: t('生育'), adoptive: t('收养'), step: t('继亲'), guardian: t('监护') }" :key="key"><input v-model="plan.scope.parentTypes" type="checkbox" :value="key" />{{ label }}</label></fieldset>
+            <fieldset class="publication__checks"><legend>{{ t('亲子关系') }}</legend><label v-for="key in PUBLICATION_PARENT_TYPES" :key="key"><input v-model="plan.scope.parentTypes" type="checkbox" :value="key" />{{ publicationParentTypeLabels[key] }}</label></fieldset>
+            <label class="publication__field">{{ t('关联关系收录方式') }}<BaseSelectControl><select name="associationMode" :value="plan.scope.associationMode ?? 'none'" @change="setAssociationMode(($event.target as HTMLSelectElement).value as PublicationAssociationMode)"><option v-for="(label, key) in associationModeLabels" :key="key" :value="key">{{ label }}</option></select></BaseSelectControl></label>
+            <fieldset class="publication__checks publication__checks--column" name="customRelationTypeIds">
+              <legend>{{ t('自定义关系筛选') }}</legend>
+              <template v-if="projectRelationTypes.length">
+                <p v-if="!(plan.scope.customRelationTypeIds?.length)" class="publication__hint publication__hint--compact">{{ t('不限自定义类型（全部收录）') }}</p>
+                <div class="publication__check-grid">
+                  <label v-for="rt in projectRelationTypes" :key="rt.id">
+                    <input
+                      type="checkbox"
+                      :value="rt.id"
+                      :checked="plan.scope.customRelationTypeIds?.includes(rt.id) ?? false"
+                      @change="toggleCustomRelationType(rt.id, ($event.target as HTMLInputElement).checked)"
+                    />
+                    <span>{{ rt.name }}</span>
+                    <small class="publication__type-meta">{{ relationTopologyLabels[rt.topology] }}</small>
+                  </label>
+                </div>
+              </template>
+              <p v-else class="publication__hint publication__hint--compact">{{ t('暂无可用自定义关系类型') }}</p>
+            </fieldset>
             <PersonPicker v-model="plan.scope.exclude" :people="context.people" :label="t('明确排除的人物')" />
+          </div></details>
+          <details v-if="showChartSettings" open><summary>{{ t('挂图设置') }}</summary><div class="publication__section">
+            <label class="publication__field">{{ t('挂图布局') }}<BaseSelectControl><select name="chartLayout" :value="plan.chart.layout ?? 'generations'" @change="setChartLayout(($event.target as HTMLSelectElement).value as PublicationChartLayout)"><option v-for="(label, key) in chartLayoutLabels" :key="key" :value="key">{{ label }}</option></select></BaseSelectControl></label>
+            <label class="publication__field">{{ t('关联展示方式') }}<BaseSelectControl><select name="associationDisplay" :value="plan.chart.associationDisplay ?? 'linesAndCards'" @change="setAssociationDisplay(($event.target as HTMLSelectElement).value as PublicationAssociationDisplay)"><option v-for="(label, key) in associationDisplayLabels" :key="key" :value="key">{{ label }}</option></select></BaseSelectControl></label>
+            <p v-if="showChartBiographiesFallback" class="publication__notice publication__notice--inline" role="note">{{ t('独立挂图不含人物传记章节，“仅在人物传记详列”将自动回退为“仅卡片列出关联”。') }}</p>
+            <fieldset v-if="currentEffectiveAssociationDisplay === 'linesAndCards'" class="publication__checks publication__checks--column" name="associationLineTypeIds">
+              <legend>{{ t('参与绘线的关系类型') }}</legend>
+              <template v-if="associationRelationTypes.length">
+                <p v-if="!(plan.chart.associationLineTypeIds?.length)" class="publication__hint publication__hint--compact">{{ t('全部已收录关联类型') }}</p>
+                <div class="publication__check-grid">
+                  <label v-for="rt in associationRelationTypes" :key="rt.id">
+                    <input
+                      type="checkbox"
+                      :value="rt.id"
+                      :checked="plan.chart.associationLineTypeIds?.includes(rt.id) ?? false"
+                      @change="toggleAssociationLineType(rt.id, ($event.target as HTMLInputElement).checked)"
+                    />
+                    <span>{{ rt.name }}</span>
+                  </label>
+                </div>
+              </template>
+              <p v-else class="publication__hint publication__hint--compact">{{ t('暂无可用自定义关系类型') }}</p>
+            </fieldset>
+            <fieldset class="publication__checks" name="colorMode">
+              <legend>{{ t('色彩模式') }}</legend>
+              <label v-for="(label, key) in colorModeLabels" :key="key">
+                <input
+                  type="radio"
+                  name="chart-color-mode"
+                  :value="key"
+                  :checked="(plan.chart.colorMode ?? 'grayscale') === key"
+                  @change="setColorMode(key as PublicationColorMode)"
+                />
+                {{ label }}
+              </label>
+            </fieldset>
+            <label class="publication__check"><input name="showEdgeLabels" type="checkbox" :checked="plan.chart.showEdgeLabels ?? true" @change="setShowEdgeLabels(($event.target as HTMLInputElement).checked)" />{{ t('显示边标签') }}</label>
           </div></details>
           <details v-if="plan.format !== 'chart'" open><summary>{{ t('章节与人物内容') }}</summary><div class="publication__section">
             <ol class="publication__chapters"><li v-for="chapter in chapters" :key="chapter"><label><input type="checkbox" :checked="plan.chapters.includes(chapter)" @change="toggleChapter(chapter, ($event.target as HTMLInputElement).checked)" />{{ chapterLabels[chapter] }}</label><span><button type="button" :aria-label="t('上移{0}', [chapterLabels[chapter]])" :disabled="plan.chapters.indexOf(chapter) <= 0" @click="moveChapter(chapter, -1)">↑</button><button type="button" :aria-label="t('下移{0}', [chapterLabels[chapter]])" :disabled="!plan.chapters.includes(chapter) || plan.chapters.indexOf(chapter) === plan.chapters.length - 1" @click="moveChapter(chapter, 1)">↓</button></span></li></ol>
@@ -362,9 +493,14 @@ summary span { font-size: .75rem; font-weight: 400; color: var(--color-muted); }
 .publication__pair { display: grid; grid-template-columns: 1fr 1fr; gap: .65rem; }
 .publication__check { display: flex; gap: .5rem; align-items: center; font-size: .85rem; }
 input[type="checkbox"], input[type="radio"] { accent-color: var(--color-primary); }
-.publication__checks { display: flex; flex-wrap: wrap; gap: .6rem 1rem; padding: 0; border: 0; font-size: .85rem; }
-.publication__checks legend { margin-bottom: .5rem; }
-.publication__checks label { display: flex; gap: .35rem; align-items: center; }
+.publication__checks { display: flex; flex-wrap: wrap; gap: .6rem 1rem; padding: 0; border: 0; font-size: .85rem; min-width: 0; }
+.publication__checks--column { display: grid; gap: .45rem; }
+.publication__check-grid { display: flex; flex-wrap: wrap; gap: .5rem .85rem; }
+.publication__checks legend { margin-bottom: .4rem; font-weight: 500; }
+.publication__checks label { display: inline-flex; gap: .35rem; align-items: center; max-width: 100%; overflow-wrap: anywhere; }
+.publication__type-meta { color: var(--color-muted); font-size: .72rem; }
+.publication__hint--compact { margin: 0; }
+.publication__notice--inline { border-radius: var(--radius-sm); }
 .publication__chapters { padding: 0; margin: 0; list-style: none; }
 .publication__chapters li { display: flex; align-items: center; justify-content: space-between; padding: .3rem 0; }
 .publication__chapters label { display: flex; align-items: center; gap: .4rem; font-size: .85rem; }

@@ -14,6 +14,7 @@ import type {
   FamilyEvent,
   Person,
   Place,
+  RelationType,
   Relationship,
   Source,
   UUID,
@@ -44,6 +45,7 @@ const lastCleanup = ref<CleanupResult>()
 const people = ref<Person[]>([])
 const duplicateCandidates = ref<DuplicateCandidate[]>([])
 const relationships = ref<Relationship[]>([])
+const relationTypes = ref<RelationType[]>([])
 const events = ref<FamilyEvent[]>([])
 const places = ref<Place[]>([])
 const sources = ref<Source[]>([])
@@ -66,10 +68,11 @@ async function loadDuplicateData(scopedProjectId = projectId.value) {
     await refreshNativeRepository(repository)
     if (request !== duplicateRequestId || scopedProjectId !== projectId.value) return
     const revision = repository.getDataRevision?.()
-    const [nextCandidates, peoplePage, nextRelationships, nextEvents, nextPlaces, nextSources, nextCitations, nextAttachments, nextLinks] = await Promise.all([
+    const [nextCandidates, peoplePage, nextRelationships, nextRelationTypes, nextEvents, nextPlaces, nextSources, nextCitations, nextAttachments, nextLinks] = await Promise.all([
       repository.listDuplicateCandidates(scopedProjectId),
       repository.listPeople(scopedProjectId, { page: 1, pageSize: Number.MAX_SAFE_INTEGER, sort: 'name' }),
       repository.listRelationships(scopedProjectId),
+      repository.listRelationTypes(scopedProjectId),
       repository.listEvents(scopedProjectId),
       repository.listPlaces(scopedProjectId),
       repository.listSources(scopedProjectId),
@@ -81,6 +84,7 @@ async function loadDuplicateData(scopedProjectId = projectId.value) {
     duplicateCandidates.value = nextCandidates
     people.value = peoplePage.items.filter(({ projectId: id, deletedAt }) => id === scopedProjectId && !deletedAt)
     relationships.value = nextRelationships.filter(({ projectId: id }) => id === scopedProjectId)
+    relationTypes.value = nextRelationTypes.filter(({ projectId: id }) => id === scopedProjectId)
     events.value = nextEvents.filter(({ projectId: id }) => id === scopedProjectId)
     places.value = nextPlaces.filter(({ projectId: id }) => id === scopedProjectId)
     sources.value = nextSources.filter(({ projectId: id }) => id === scopedProjectId)
@@ -198,6 +202,7 @@ watch(projectId, () => {
       :expected-revision="mergeTarget.expectedRevision"
       :people="people"
       :relationships="relationships"
+      :relation-types="relationTypes"
       :events="events"
       :citations="citations"
       :attachment-links="attachmentLinks"

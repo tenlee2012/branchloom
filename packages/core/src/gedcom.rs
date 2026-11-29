@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use crate::core::error::{CoreError, CoreResult};
+use crate::core::relation_type::is_custom_or_association_relationship;
 use crate::project_format::{ProjectData, PROJECT_COLLECTIONS};
 
 pub const GEDCOM_EXTENSION: &str = "ged";
@@ -19,6 +20,8 @@ pub struct GedcomSummary {
     pub people: usize,
     pub relationships: usize,
     pub places: usize,
+    pub skipped_custom_relationships: usize,
+    pub skipped_relation_types: usize,
     pub warnings: Vec<String>,
 }
 
@@ -339,9 +342,80 @@ pub fn parse_gedcom(bytes: &[u8], fallback_name: &str) -> CoreResult<GedcomImpor
         people: data.collections["people"].len(),
         relationships: data.collections["relationships"].len(),
         places: data.collections["places"].len(),
+        skipped_custom_relationships: 0,
+        skipped_relation_types: 0,
         warnings,
     };
     Ok(GedcomImport { data, summary })
+}
+
+pub fn summarize_gedcom_export(data: &ProjectData) -> GedcomSummary {
+    let unsupported_count = [
+        "organizations",
+        "careers",
+        "personTitles",
+        "events",
+        "sources",
+        "citations",
+        "attachments",
+        "attachmentLinks",
+        "issues",
+    ]
+    .into_iter()
+    .map(|collection| data.collections.get(collection).map_or(0, Vec::len))
+    .sum::<usize>();
+    let mut warnings: Vec<String> = (unsupported_count > 0)
+        .then(|| {
+            format!(
+                "{unsupported_count} 条 Branchloom 扩展记录不属于首版 GEDCOM 映射范围，完整备份请使用 .blp 项目包"
+            )
+        })
+        .into_iter()
+        .collect();
+    let all_relationships = data
+        .collections
+        .get("relationships")
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let skipped_custom_relationships = all_relationships
+        .iter()
+        .filter(|relationship| is_custom_or_association_relationship(relationship))
+        .count();
+    let exported_relationships = all_relationships
+        .len()
+        .saturating_sub(skipped_custom_relationships);
+    let skipped_relation_types = data.collections.get("relationTypes").map_or(0, Vec::len);
+    if skipped_custom_relationships > 0 {
+        warnings.push(format!(
+            "{skipped_custom_relationships} 条自定义或关联关系无法无损映射到 GEDCOM，已跳过导出，完整备份请使用 .blp 项目包"
+        ));
+    }
+    if skipped_relation_types > 0 {
+        warnings.push(format!(
+            "{skipped_relation_types} 项自定义关系类型词表不会写入 GEDCOM，完整备份请使用 .blp 项目包"
+        ));
+    }
+    let coordinate_count = data
+        .collections
+        .get("places")
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|place| place.get("coordinates").is_some())
+        .count();
+    if coordinate_count > 0 {
+        warnings.push(format!(
+            "{coordinate_count} 个地点的 GPS 坐标不会写入 GEDCOM，完整备份请使用 .blp 项目包"
+        ));
+    }
+    GedcomSummary {
+        people: data.collections.get("people").map_or(0, Vec::len),
+        relationships: exported_relationships,
+        places: data.collections.get("places").map_or(0, Vec::len),
+        skipped_custom_relationships,
+        skipped_relation_types,
+        warnings,
+    }
 }
 
 pub fn export_gedcom(data: &ProjectData) -> CoreResult<String> {
@@ -456,7 +530,10 @@ fn export_families(
 ) -> CoreResult<ExportFamilies> {
     let partner_relationships = relationships
         .iter()
-        .filter(|relationship| relationship["category"] == "partner")
+        .filter(|relationship| {
+            relationship["category"] == "partner"
+                && !is_custom_or_association_relationship(relationship)
+        })
         .collect::<Vec<_>>();
     let mut partner_pairs = Vec::new();
     for partner in &partner_relationships {
@@ -471,10 +548,9 @@ fn export_families(
     partner_pairs.dedup();
 
     let mut parent_relationships = BTreeMap::<String, Vec<&Value>>::new();
-    for relationship in relationships
-        .iter()
-        .filter(|relationship| relationship["category"] == "parent")
-    {
+    for relationship in relationships.iter().filter(|relationship| {
+        relationship["category"] == "parent" && !is_custom_or_association_relationship(relationship)
+    }) {
         parent_relationships
             .entry(required_string(relationship, "toPersonId")?.to_owned())
             .or_default()
@@ -752,12 +828,14 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> CoreResult<String> {
         ));
     }
     let units = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             if little_endian {
-                u16::from_le_bytes([pair[0], pair[1]])
+                u16::from_le_bytes(*pair)
             } else {
-                u16::from_be_bytes([pair[0], pair[1]])
+                u16::from_be_bytes(*pair)
             }
         })
         .collect::<Vec<_>>();
@@ -1294,5 +1372,103 @@ mod tests {
         assert_eq!(parse_date("AFT JAN 1900")["start"], "1900-01");
         assert_eq!(parse_date("BET 1900 AND 1902")["precision"], "range");
         assert_eq!(parse_date("民国三年")["precision"], "unknown");
+    }
+
+    #[test]
+    fn export_skips_custom_and_association_relationships_and_reports_loss_summary() {
+        let mut imported = parse_gedcom(FAMILY.as_bytes(), "family").expect("parse family");
+        let project_id = imported.data.project_id().unwrap().to_owned();
+        let people_ids = imported.data.collections["people"]
+            .iter()
+            .map(|p| p["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let baseline_builtin = imported.data.collections["relationships"].len();
+
+        imported
+            .data
+            .collections
+            .get_mut("relationTypes")
+            .unwrap()
+            .extend([
+                json!({
+                    "id": "rt-mentor",
+                    "projectId": project_id,
+                    "topology": "association",
+                    "name": "师徒",
+                    "direction": "directed",
+                    "fromRole": "师父",
+                    "toRole": "徒弟",
+                    "lineStyle": "dash_dot",
+                    "colorToken": "amber",
+                    "description": "",
+                    "sortOrder": 10,
+                    "createdAt": "2026-11-23T15:00:00Z",
+                    "updatedAt": "2026-11-23T15:00:00Z"
+                }),
+                json!({
+                    "id": "rt-custom-parent",
+                    "projectId": project_id,
+                    "topology": "parent",
+                    "name": "兼祧",
+                    "direction": "directed",
+                    "fromRole": "兼祧父",
+                    "toRole": "兼祧子",
+                    "lineStyle": "long_dashed",
+                    "colorToken": "blue",
+                    "description": "",
+                    "sortOrder": 20,
+                    "createdAt": "2026-11-23T15:00:00Z",
+                    "updatedAt": "2026-11-23T15:00:00Z"
+                }),
+            ]);
+        imported
+            .data
+            .collections
+            .get_mut("relationships")
+            .unwrap()
+            .extend([
+                json!({
+                    "id": "rel-assoc",
+                    "projectId": project_id,
+                    "fromPersonId": people_ids[0],
+                    "toPersonId": people_ids[1],
+                    "category": "association",
+                    "type": "custom",
+                    "relationTypeId": "rt-mentor",
+                    "notes": "",
+                    "sourceIds": []
+                }),
+                json!({
+                    "id": "rel-custom-parent",
+                    "projectId": project_id,
+                    "fromPersonId": people_ids[0],
+                    "toPersonId": people_ids[2],
+                    "category": "parent",
+                    "type": "custom",
+                    "relationTypeId": "rt-custom-parent",
+                    "notes": "",
+                    "sourceIds": []
+                }),
+            ]);
+
+        let summary = summarize_gedcom_export(&imported.data);
+        assert_eq!(summary.relationships, baseline_builtin);
+        assert_eq!(summary.skipped_custom_relationships, 2);
+        assert_eq!(summary.skipped_relation_types, 2);
+        assert!(summary
+            .warnings
+            .iter()
+            .any(|w| w.contains("2 条自定义或关联关系")));
+        assert!(summary
+            .warnings
+            .iter()
+            .any(|w| w.contains("2 项自定义关系类型词表")));
+
+        let encoded = export_gedcom(&imported.data).expect("export gedcom");
+        let reimported = parse_gedcom(encoded.as_bytes(), "reimport").expect("parse exported");
+        assert_eq!(
+            reimported.data.collections["relationships"].len(),
+            baseline_builtin
+        );
     }
 }

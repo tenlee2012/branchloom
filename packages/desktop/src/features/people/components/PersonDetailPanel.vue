@@ -18,6 +18,10 @@ import {
   isPrimaryName,
   personNameTypeLabels,
 } from '../../../shared/domain/personNames'
+import {
+  formatCertaintyAndTraditionBadge,
+  formatRelationTypeSentence,
+} from '../../../shared/domain/relationTypes'
 import type {
   Attachment,
   AttachmentLink,
@@ -27,16 +31,22 @@ import type {
   Organization,
   Person,
   Place,
+  RelationType,
   Relationship,
   Source,
 } from '../../../shared/domain/types'
-import { relationshipDisplayLabel } from '../../relationships/composables/useRelationshipEditor'
+import RelationTypeLinePreview from '../../relationships/components/RelationTypeLinePreview.vue'
+import {
+  relationshipDisplayLabel,
+  relationshipTypeLabel,
+} from '../../relationships/composables/useRelationshipEditor'
 import PersonEventsModule from './PersonEventsModule.vue'
 
 const props = withDefaults(defineProps<{
   person: Person
   relationships?: Relationship[]
   projectRelationships?: Relationship[]
+  relationTypes?: RelationType[]
   people?: Person[]
   careers?: CareerRecord[]
   organizations?: Organization[]
@@ -49,6 +59,7 @@ const props = withDefaults(defineProps<{
 }>(), {
   relationships: () => [],
   projectRelationships: () => [],
+  relationTypes: () => [],
   people: () => [],
   careers: () => [],
   organizations: () => [],
@@ -63,6 +74,7 @@ const emit = defineEmits<{
   edit: []
   delete: []
   addRelationship: []
+  addAssociation: []
   quickAddRelative: []
   queryKinship: []
   editRelationship: [relationship: Relationship]
@@ -129,6 +141,41 @@ const albumAttachments = computed(() => props.attachmentLinks
 const previewAttachment = ref<Attachment>()
 const activeDetailModule = ref<'overview' | 'life' | 'events' | 'materials'>('overview')
 const personById = computed(() => new Map(props.people.map((person) => [person.id, person])))
+const relationTypeById = computed(() => new Map(props.relationTypes.map((item) => [item.id, item])))
+const kinshipRelationships = computed(() =>
+  props.relationships.filter((relationship) => relationship.category !== 'association'))
+const associationRelationships = computed(() =>
+  props.relationships
+    .filter((relationship) => relationship.category === 'association')
+    .sort((left, right) => {
+      const leftType = left.relationTypeId ? relationTypeById.value.get(left.relationTypeId) : undefined
+      const rightType = right.relationTypeId ? relationTypeById.value.get(right.relationTypeId) : undefined
+      return (leftType?.sortOrder ?? 0) - (rightType?.sortOrder ?? 0)
+        || (leftType?.name ?? '').localeCompare(rightType?.name ?? '', 'zh-CN')
+        || left.id.localeCompare(right.id)
+    }))
+
+function relationTypeFor(relationship: Relationship): RelationType | undefined {
+  return relationship.relationTypeId ? relationTypeById.value.get(relationship.relationTypeId) : undefined
+}
+
+function relationshipCertaintyBadge(relationship: Relationship): string {
+  return formatCertaintyAndTraditionBadge(relationship.certainty, relationship.tradition)
+}
+
+function associationSentence(relationship: Relationship): string {
+  const relationType = relationTypeFor(relationship)
+  if (!relationType) return ''
+  const fromPerson = personById.value.get(relationship.fromPersonId)
+    ?? (relationship.fromPersonId === props.person.id ? props.person : undefined)
+  const toPerson = personById.value.get(relationship.toPersonId)
+    ?? (relationship.toPersonId === props.person.id ? props.person : undefined)
+  return formatRelationTypeSentence(
+    relationType,
+    fromPerson ? primaryName(fromPerson) : t('未知人物'),
+    toPerson ? primaryName(toPerson) : t('未知人物'),
+  )
+}
 watch(() => props.person.id, () => { activeDetailModule.value = 'overview' })
 const derivedRelationshipGroups = computed(() => {
   const lineage = props.projectRelationships.filter((relationship) =>
@@ -456,7 +503,7 @@ function citationSource(citation: Citation) {
     <section v-show="activeDetailModule === 'overview'" class="person-detail-panel__module person-detail-panel__relationships" data-person-relationships aria-labelledby="person-relationships-heading">
       <div class="person-detail-panel__section-heading">
         <div>
-          <h2 id="person-relationships-heading">{{ t('家庭关系') }}</h2>
+          <h2 id="person-relationships-heading">{{ t('亲属关系') }}</h2>
           <p>{{ t('兄弟姐妹与祖孙关系会从这些直接关系推导。') }}</p>
         </div>
         <div class="person-detail-panel__relationship-actions">
@@ -466,17 +513,22 @@ function citationSource(citation: Citation) {
           <BaseButton :name="t('添加人物')" @click="emit('quickAddRelative')"> {{ t('添加人物') }} </BaseButton>
         </div>
       </div>
-      <ul v-if="relationships.length">
-        <li v-for="relationship in relationships" :key="relationship.id" :data-relationship-id="relationship.id">
+      <ul v-if="kinshipRelationships.length">
+        <li v-for="relationship in kinshipRelationships" :key="relationship.id" :data-relationship-id="relationship.id">
           <div>
-            <strong>{{ relationshipDisplayLabel(relationship, person.id, otherPerson(relationship)) }}</strong>
+            <strong>{{ relationshipDisplayLabel(relationship, person.id, otherPerson(relationship), relationTypeById) }}</strong>
             <span>{{ otherPerson(relationship) ? primaryName(otherPerson(relationship)!) : t('人物资料待读取') }}</span>
-            <small>{{ relationship.type }}</small>
+            <div class="person-detail-panel__relationship-meta">
+              <small>{{ relationshipTypeLabel(relationship, relationTypeById) }}</small>
+              <StatusBadge v-if="relationshipCertaintyBadge(relationship)" tone="warning">
+                {{ relationshipCertaintyBadge(relationship) }}
+              </StatusBadge>
+            </div>
           </div>
           <BaseButton
             variant="ghost"
             size="sm"
-            :aria-label="t('编辑关系：{0} {1}', [relationshipDisplayLabel(relationship, person.id, otherPerson(relationship)), otherPerson(relationship) ? primaryName(otherPerson(relationship)!) : t('未知人物')])"
+            :aria-label="t('编辑关系：{0} {1}', [relationshipDisplayLabel(relationship, person.id, otherPerson(relationship), relationTypeById), otherPerson(relationship) ? primaryName(otherPerson(relationship)!) : t('未知人物')])"
             @click="emit('editRelationship', relationship)"
           > {{ t('编辑') }} </BaseButton>
         </li>
@@ -499,6 +551,47 @@ function citationSource(citation: Citation) {
         </div>
         <small>{{ t('以上关系由已记录的亲生或收养亲子关系即时推导，不另存为关系记录。') }}</small>
       </div>
+    </section>
+
+    <section v-show="activeDetailModule === 'overview'" class="person-detail-panel__module person-detail-panel__relationships person-detail-panel__associations" data-person-associations aria-labelledby="person-associations-heading">
+      <div class="person-detail-panel__section-heading">
+        <div>
+          <h2 id="person-associations-heading">{{ t('关联关系') }}</h2>
+        </div>
+        <div class="person-detail-panel__relationship-actions">
+          <BaseButton :name="t('添加关联关系')" variant="secondary" @click="emit('addAssociation')">
+            {{ t('添加关联关系') }}
+          </BaseButton>
+        </div>
+      </div>
+      <ul v-if="associationRelationships.length">
+        <li v-for="relationship in associationRelationships" :key="relationship.id" :data-relationship-id="relationship.id">
+          <div>
+            <div class="person-detail-panel__relationship-head">
+              <RelationTypeLinePreview
+                v-if="relationTypeFor(relationship)"
+                :line-style="relationTypeFor(relationship)!.lineStyle"
+                :color-token="relationTypeFor(relationship)!.colorToken"
+                :direction="relationTypeFor(relationship)!.direction"
+                compact
+              />
+              <strong>{{ relationshipDisplayLabel(relationship, person.id, otherPerson(relationship), relationTypeById) }}</strong>
+            </div>
+            <span>{{ otherPerson(relationship) ? primaryName(otherPerson(relationship)!) : t('人物资料待读取') }}</span>
+            <small v-if="associationSentence(relationship)">{{ associationSentence(relationship) }}</small>
+            <div v-if="relationshipCertaintyBadge(relationship)" class="person-detail-panel__relationship-meta">
+              <StatusBadge tone="warning">{{ relationshipCertaintyBadge(relationship) }}</StatusBadge>
+            </div>
+          </div>
+          <BaseButton
+            variant="ghost"
+            size="sm"
+            :aria-label="t('编辑关系：{0} {1}', [relationshipDisplayLabel(relationship, person.id, otherPerson(relationship), relationTypeById), otherPerson(relationship) ? primaryName(otherPerson(relationship)!) : t('未知人物')])"
+            @click="emit('editRelationship', relationship)"
+          > {{ t('编辑') }} </BaseButton>
+        </li>
+      </ul>
+      <p v-else class="person-detail-panel__empty">{{ t('暂无关联关系') }}</p>
     </section>
 
     <section v-show="activeDetailModule === 'materials'" class="person-detail-panel__module person-detail-panel__evidence" data-person-evidence aria-labelledby="person-evidence-heading">
@@ -610,6 +703,8 @@ function citationSource(citation: Citation) {
 .person-detail-panel__relationships ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 .person-detail-panel__relationships li { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-2); padding: var(--space-3); border-radius: var(--radius-sm); background: var(--color-muted-surface); }
 .person-detail-panel__relationships li > div { display: grid; gap: var(--space-1); }
+.person-detail-panel__relationship-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.person-detail-panel__relationship-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .person-detail-panel__relationships li span, .person-detail-panel__relationships li small { color: var(--color-muted); }
 .person-detail-panel__derived { display: grid; gap: var(--space-2); padding: var(--space-3); border-top: 1px solid var(--color-border); }
 .person-detail-panel__derived > div { display: grid; grid-template-columns: 5rem minmax(0, 1fr); gap: var(--space-3); }

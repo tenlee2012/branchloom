@@ -6,6 +6,9 @@ use serde_json::{json, Value};
 use super::required_record_string;
 use crate::contract::normalize_name;
 use crate::core::error::{CoreError, CoreResult};
+use crate::core::relation_type::{
+    normalize_relationship_endpoints, relationship_identity_key, RelationType,
+};
 use crate::storage::DesktopRecordChange;
 
 #[cfg(test)]
@@ -107,9 +110,24 @@ pub(super) fn plan(
             ..Default::default()
         },
     };
+    let relation_types = state
+        .get("relationTypes")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    let rt: RelationType = serde_json::from_value(item.clone())?;
+                    Ok((rt.id.clone(), rt))
+                })
+                .collect::<CoreResult<HashMap<_, _>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
     let retained_person = merged_person(keep, remove, &input.choices, timestamp)?;
     merge.change("people", keep, Some(retained_person.clone()))?;
-    let relationship_targets = merge.relationships(record_list(state, "relationships")?)?;
+    let relationship_targets =
+        merge.relationships(record_list(state, "relationships")?, &relation_types)?;
     merge.events(record_list(state, "events")?)?;
     let related_citations =
         merge.citations(record_list(state, "citations")?, &relationship_targets)?;
@@ -290,15 +308,15 @@ fn source_ids<'a>(
     Ok(ids)
 }
 
-fn relationship_key(record: &Value) -> CoreResult<(&str, &str, &str, &str)> {
-    let category = required_record_string(record, "category")?;
-    let kind = required_record_string(record, "type")?;
-    let mut from = required_record_string(record, "fromPersonId")?;
-    let mut to = required_record_string(record, "toPersonId")?;
-    if category == "partner" && from > to {
-        std::mem::swap(&mut from, &mut to);
-    }
-    Ok((category, kind, from, to))
+fn relationship_key(
+    record: &Value,
+    relation_types: &HashMap<String, RelationType>,
+) -> CoreResult<(String, String, Option<String>, String, String)> {
+    let rt = record
+        .get("relationTypeId")
+        .and_then(Value::as_str)
+        .and_then(|id| relation_types.get(id));
+    relationship_identity_key(record, rt)
 }
 
 fn creates_self_relationship(before: &Value, after: &Value) -> bool {
@@ -327,7 +345,7 @@ fn combine_relationship(
             || choice.relationship_ids == [remove_id, keep_id]
     });
     let mut fields = Vec::new();
-    for field in ["start", "end", "placeId", "notes"] {
+    for field in ["start", "end", "placeId", "notes", "certainty", "tradition"] {
         let left = keep
             .get(field)
             .filter(|value| !value.is_null() && *value != "");
@@ -392,7 +410,11 @@ impl Merge<'_> {
         *id == self.input.keep_person_id || *id == self.input.remove_person_id
     }
 
-    fn relationships<'a>(&mut self, records: &'a [Value]) -> CoreResult<RelationshipTargets<'a>> {
+    fn relationships<'a>(
+        &mut self,
+        records: &'a [Value],
+        relation_types: &HashMap<String, RelationType>,
+    ) -> CoreResult<RelationshipTargets<'a>> {
         let mut relationships = Vec::new();
         let mut targets = HashMap::new();
         for before in records.iter().filter(|record| {
@@ -403,6 +425,11 @@ impl Merge<'_> {
             let mut after = before.clone();
             self.replace_person(&mut after, "fromPersonId");
             self.replace_person(&mut after, "toPersonId");
+            let rt = after
+                .get("relationTypeId")
+                .and_then(Value::as_str)
+                .and_then(|rt_id| relation_types.get(rt_id));
+            normalize_relationship_endpoints(&mut after, rt)?;
             let retained = selected(&self.input.choices.retained_relationship_ids, id);
             if creates_self_relationship(before, &after) {
                 targets.insert(
@@ -426,7 +453,7 @@ impl Merge<'_> {
         for (id, before, after, _) in relationships.iter().filter(|(_, _, _, retained)| *retained) {
             let rewired = *before != after;
             self.summary.rewired_relationships += usize::from(rewired);
-            let key = relationship_key(after)?;
+            let key = relationship_key(after, relation_types)?;
             if let Some(&index) = groups.get(&key) {
                 let (prior_id, _, prior, prior_rewired) = &mut kept[index];
                 if rewired || *prior_rewired {
@@ -436,7 +463,7 @@ impl Merge<'_> {
                         &self.input.choices.relationship_conflict_choices,
                     )?;
                     *prior_rewired = true;
-                    targets.insert(*id, Some(Target::Relationship(*prior_id)));
+                    targets.insert(*id, Some(Target::Relationship(prior_id)));
                     continue;
                 }
             }
@@ -445,7 +472,7 @@ impl Merge<'_> {
         }
         for (id, _, after, _) in relationships.iter().filter(|(_, _, _, retained)| !retained) {
             let replacement = groups
-                .get(&relationship_key(after)?)
+                .get(&relationship_key(after, relation_types)?)
                 .map(|index| kept[*index].0);
             targets.insert(
                 *id,

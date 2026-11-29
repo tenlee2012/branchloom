@@ -294,9 +294,9 @@ function isExact(to: string) {
   display: flex;
   min-width: 0;
   flex-direction: column;
-  border-right: 1px solid rgb(20 56 43 / 44%);
-  background: var(--color-primary-strong);
-  color: #fffdf6;
+  border-right: 1px solid var(--color-sidebar-border);
+  background: var(--color-sidebar-bg);
+  color: var(--color-sidebar-text);
 }
 
 .app-sidebar__brand {
@@ -305,7 +305,7 @@ function isExact(to: string) {
   flex-direction: column;
   gap: .55rem;
   padding: 2.8rem 1rem .9rem;
-  color: #fffdf6;
+  color: var(--color-sidebar-text);
   text-align: center;
   text-decoration: none;
 }
@@ -313,7 +313,7 @@ function isExact(to: string) {
 .app-sidebar__seal {
   width: 4.5rem;
   height: 4.5rem;
-  border: 1px solid rgb(255 253 246 / 72%);
+  border: 1px solid var(--color-sidebar-seal-border);
   border-radius: 50%;
   object-fit: cover;
 }
@@ -338,7 +338,7 @@ function isExact(to: string) {
 
 .app-sidebar__brand small {
   margin-top: .2rem;
-  color: rgb(255 253 246 / 78%);
+  color: var(--color-sidebar-muted);
   font-size: .66rem;
   letter-spacing: .2em;
 }
@@ -348,17 +348,17 @@ function isExact(to: string) {
   gap: .55rem;
   margin: 0 1.1rem 1rem;
   padding: 1rem .35rem;
-  border-bottom: 1px solid rgb(255 253 246 / 26%);
+  border-bottom: 1px solid var(--color-sidebar-divider);
 }
 
 .app-sidebar__project span {
-  color: rgb(255 253 246 / 68%);
+  color: var(--color-sidebar-muted);
   font-size: .72rem;
   letter-spacing: .08em;
 }
 
 .app-sidebar__project--empty a {
-  color: #fffdf6;
+  color: var(--color-sidebar-text);
   font-family: var(--font-heading);
   font-size: .95rem;
   text-decoration: none;
@@ -486,22 +486,22 @@ function isExact(to: string) {
   gap: var(--space-3);
   padding: var(--space-2) var(--space-3);
   border-radius: .5rem;
-  color: rgb(255 253 246 / 86%);
+  color: var(--color-sidebar-text-soft);
   font-size: .96rem;
   font-weight: 560;
   text-decoration: none;
 }
 
 .app-sidebar__link:hover {
-  background: rgb(255 253 246 / 10%);
-  color: #fff;
+  background: var(--color-sidebar-hover);
+  color: var(--color-sidebar-active-text);
 }
 
 .app-sidebar__link--active,
 .app-sidebar__link[aria-current='page'] {
-  background: var(--color-primary-active);
-  box-shadow: inset 0 0 0 1px rgb(255 253 246 / 10%);
-  color: #fff;
+  background: var(--color-sidebar-active);
+  box-shadow: inset 0 0 0 1px var(--color-sidebar-active-border);
+  color: var(--color-sidebar-active-text);
 }
 
 .app-sidebar__glyph {
@@ -518,7 +518,7 @@ function isExact(to: string) {
 .app-sidebar__navigation--project {
   margin-top: auto;
   padding-top: 1.1rem;
-  border-top: 1px solid rgb(255 253 246 / 26%);
+  border-top: 1px solid var(--color-sidebar-divider);
 }
 
 .app-sidebar__badge {
@@ -529,7 +529,7 @@ function isExact(to: string) {
   place-items: center;
   border-radius: 50%;
   background: var(--color-accent);
-  color: white;
+  color: var(--color-accent-text);
   font-size: .7rem;
 }
 
@@ -538,8 +538,8 @@ function isExact(to: string) {
   gap: .8rem;
   margin: 1rem 1.1rem 1.35rem;
   padding-top: 1rem;
-  border-top: 1px solid rgb(255 253 246 / 26%);
-  color: rgb(255 253 246 / 86%);
+  border-top: 1px solid var(--color-sidebar-divider);
+  color: var(--color-sidebar-text-soft);
   font-size: .78rem;
 }
 
@@ -555,7 +555,7 @@ function isExact(to: string) {
 .app-sidebar__language :deep(.language-select) { color: inherit; }
 
 .app-sidebar__footer a[aria-current='page'] {
-  color: #fff;
+  color: var(--color-sidebar-active-text);
   font-weight: 700;
 }
 

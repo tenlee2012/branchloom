@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import type { Person, PrototypeState, Relationship } from '../../../shared/domain/types'
+import type { Person, PrototypeState, RelationType, Relationship } from '../../../shared/domain/types'
 import { createDemoState } from '../../../shared/fixtures/demoState'
-import { buildVisibleGraph, type VisibleGraphOptions } from './buildVisibleGraph'
+import { buildVisibleGraph, buildVisibleGraphLegend, type VisibleGraphOptions } from './buildVisibleGraph'
 
 function options(patch: Partial<VisibleGraphOptions> = {}): VisibleGraphOptions {
   return {
@@ -279,5 +279,226 @@ describe('buildVisibleGraph', () => {
       'r-separated': ['分居', 'dashed'],
       'r-step': ['继亲', 'dotted'],
     })
+  })
+
+  it('resolves custom/association edges, supports layer toggle/filtering, expands network neighbors, and builds a dynamic legend', () => {
+    const relationTypes: RelationType[] = [
+      {
+        id: 'rt-mentor',
+        projectId: 'project-myth',
+        topology: 'association',
+        name: '师徒',
+        direction: 'directed',
+        fromRole: '师父',
+        toRole: '徒弟',
+        lineStyle: 'dash_dot',
+        colorToken: 'amber',
+        description: '',
+        sortOrder: 10,
+        createdAt: '2026-11-23T00:00:00.000Z',
+        updatedAt: '2026-11-23T00:00:00.000Z',
+      },
+      {
+        id: 'rt-rival',
+        projectId: 'project-myth',
+        topology: 'association',
+        name: '宿敌',
+        direction: 'symmetric',
+        fromRole: '',
+        toRole: '',
+        lineStyle: 'dotted',
+        colorToken: 'red',
+        description: '',
+        sortOrder: 20,
+        createdAt: '2026-11-23T00:00:00.000Z',
+        updatedAt: '2026-11-23T00:00:00.000Z',
+      },
+      {
+        id: 'rt-gestation',
+        projectId: 'project-myth',
+        topology: 'parent',
+        name: '二次孕育',
+        direction: 'directed',
+        fromRole: '孕育者',
+        toRole: '所孕育者',
+        lineStyle: 'long_dashed',
+        colorToken: 'purple',
+        description: '',
+        sortOrder: 5,
+        createdAt: '2026-11-23T00:00:00.000Z',
+        updatedAt: '2026-11-23T00:00:00.000Z',
+      },
+    ]
+    const makePerson = (id: string, name: string): Person => ({
+      id,
+      projectId: 'project-myth',
+      names: [{ value: name, type: 'personal', primary: true }],
+      sex: 'unknown',
+      status: 'unknown',
+      biography: '',
+      notes: '',
+      sourceIds: [],
+      updatedAt: '2026-11-23T00:00:00.000Z',
+    })
+    const state: PrototypeState = {
+      schemaVersion: 2,
+      projects: [],
+      people: [
+        makePerson('zeus', '宙斯'),
+        makePerson('dionysus', '狄俄尼索斯'),
+        makePerson('pentheus', '彭透斯'),
+        makePerson('silenus', '西勒诺斯'),
+      ],
+      organizations: [],
+      careers: [],
+      personTitles: [],
+      relationTypes,
+      relationships: [
+        {
+          id: 'rel-gestation',
+          projectId: 'project-myth',
+          category: 'parent',
+          type: 'custom',
+          relationTypeId: 'rt-gestation',
+          fromPersonId: 'zeus',
+          toPersonId: 'dionysus',
+          certainty: 'legendary',
+          tradition: '酒神颂',
+          notes: '',
+          sourceIds: [],
+        },
+        {
+          id: 'rel-cousin-parent',
+          projectId: 'project-myth',
+          category: 'parent',
+          type: 'biological',
+          fromPersonId: 'zeus',
+          toPersonId: 'pentheus',
+          notes: '',
+          sourceIds: [],
+        },
+        {
+          id: 'rel-rival',
+          projectId: 'project-myth',
+          category: 'association',
+          type: 'custom',
+          relationTypeId: 'rt-rival',
+          fromPersonId: 'dionysus',
+          toPersonId: 'pentheus',
+          notes: '',
+          sourceIds: [],
+        },
+        {
+          id: 'rel-mentor',
+          projectId: 'project-myth',
+          category: 'association',
+          type: 'custom',
+          relationTypeId: 'rt-mentor',
+          fromPersonId: 'silenus',
+          toPersonId: 'dionysus',
+          notes: '',
+          sourceIds: [],
+        },
+        {
+          id: 'rel-self-mentor',
+          projectId: 'project-myth',
+          category: 'association',
+          type: 'custom',
+          relationTypeId: 'rt-mentor',
+          fromPersonId: 'dionysus',
+          toPersonId: 'dionysus',
+          notes: '',
+          sourceIds: [],
+        },
+      ],
+      events: [],
+      places: [],
+      sources: [],
+      citations: [],
+      attachments: [],
+      attachmentLinks: [],
+      snapshots: [],
+      issues: [],
+    }
+
+    const treeGraph = buildVisibleGraph(state, {
+      centerPersonId: 'dionysus',
+      mode: 'combined',
+      generationsUp: 1,
+      generationsDown: 1,
+      collapsedPersonIds: new Set(),
+      relationTypes,
+      showAssociations: true,
+      canvasLayout: 'tree',
+    })
+    expect(ids(treeGraph)).toEqual(['zeus', 'dionysus', 'pentheus'])
+    expect(treeGraph.edges.find(({ id }) => id === 'rel-gestation')).toMatchObject({
+      label: '二次孕育',
+      relationLineStyle: 'long_dashed',
+      colorToken: 'purple',
+      showArrow: false,
+    })
+    expect(treeGraph.edges.find(({ id }) => id === 'rel-rival')).toMatchObject({
+      label: '宿敌',
+      relationLineStyle: 'dotted',
+      colorToken: 'red',
+      showArrow: false,
+    })
+    expect(treeGraph.edges.find(({ id }) => id === 'rel-self-mentor')).toMatchObject({
+      label: '师徒',
+      relationLineStyle: 'dash_dot',
+      colorToken: 'amber',
+      showArrow: true,
+      isSelfLoop: true,
+    })
+
+    const hiddenAssociations = buildVisibleGraph(state, {
+      centerPersonId: 'dionysus',
+      mode: 'combined',
+      generationsUp: 1,
+      generationsDown: 1,
+      collapsedPersonIds: new Set(),
+      relationTypes,
+      showAssociations: false,
+    })
+    expect(hiddenAssociations.edges.some(({ category }) => category === 'association')).toBe(false)
+    expect(buildVisibleGraphLegend(hiddenAssociations.edges, relationTypes).map((item) => item.label))
+      .toEqual(['亲生', '二次孕育'])
+
+    const filteredGraph = buildVisibleGraph(state, {
+      centerPersonId: 'dionysus',
+      mode: 'combined',
+      generationsUp: 1,
+      generationsDown: 1,
+      collapsedPersonIds: new Set(),
+      relationTypes,
+      showAssociations: true,
+      associationTypeFilter: 'rt-rival',
+    })
+    expect(filteredGraph.edges.filter(({ category }) => category === 'association').map(({ id }) => id))
+      .toEqual(['rel-rival'])
+
+    const networkGraph = buildVisibleGraph(state, {
+      centerPersonId: 'dionysus',
+      mode: 'combined',
+      generationsUp: 1,
+      generationsDown: 1,
+      collapsedPersonIds: new Set(),
+      relationTypes,
+      showAssociations: true,
+      canvasLayout: 'network',
+    })
+    expect(ids(networkGraph)).toContain('silenus')
+    expect(networkGraph.edges.find(({ id }) => id === 'rel-mentor')).toMatchObject({
+      label: '师徒',
+      showArrow: true,
+    })
+    const legend = buildVisibleGraphLegend(networkGraph.edges, relationTypes)
+    expect(legend.map((item) => [item.label, item.showArrow])).toEqual([
+      ['亲生', false],
+      ['二次孕育', false],
+      ['师徒', true],
+      ['宿敌', false],
+    ])
   })
 })

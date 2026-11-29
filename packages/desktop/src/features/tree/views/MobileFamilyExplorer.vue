@@ -13,6 +13,7 @@ import BaseButton from '../../../design-system/BaseButton.vue'
 import EmptyState from '../../../design-system/EmptyState.vue'
 import type { BoundedFamilySlice, Person, Project, Relationship } from '../../../shared/domain/types'
 import { getPrimaryName } from '../../../shared/domain/personNames'
+import { useRelationTypesStore } from '../../../app/stores/relationTypes'
 import { useBranchloomRepository } from '../../../shared/repository/injection'
 import QuickAddRelativeDialog from '../../relationships/components/QuickAddRelativeDialog.vue'
 import {
@@ -23,6 +24,7 @@ import {
 const route = useRoute()
 const router = useRouter()
 const repository = useBranchloomRepository()
+const relationTypesStore = useRelationTypesStore()
 const projectId = computed(() => String(route.params.projectId ?? ''))
 const requestedCenterId = computed(() => typeof route.query.personId === 'string'
   ? route.query.personId
@@ -37,11 +39,12 @@ const quickAddOpen = ref(false)
 const quickAddPreset = ref<'parent' | 'partner' | 'child' | 'custom'>('custom')
 let latestRequest = 0
 
+const relationTypes = computed(() => relationTypesStore.getForProject(projectId.value))
 const centerPerson = computed(() => familySlice.value?.people
   .find(({ id }) => id === familySlice.value?.centerPersonId))
 const centerName = computed(() => centerPerson.value ? getPrimaryName(centerPerson.value) : t('未选择中心人物'))
 const branches = computed(() => familySlice.value
-  ? buildMobileFamilyBranches(familySlice.value, familySlice.value.centerPersonId)
+  ? buildMobileFamilyBranches(familySlice.value, familySlice.value.centerPersonId, relationTypes.value)
   : [])
 
 watch(
@@ -74,9 +77,12 @@ async function load() {
   loadError.value = ''
   changingCenterId.value = routeCenterId
   try {
-    const loadedProject = project.value?.id === scopedProjectId
-      ? project.value
-      : await repository.getProject(scopedProjectId)
+    const [loadedProject] = await Promise.all([
+      project.value?.id === scopedProjectId
+        ? Promise.resolve(project.value)
+        : repository.getProject(scopedProjectId),
+      relationTypesStore.load(repository, scopedProjectId),
+    ])
     let centerId = routeCenterId || loadedProject.defaultPersonId || ''
     if (!centerId) {
       const page = await repository.listPeople(scopedProjectId, {

@@ -4,6 +4,10 @@ import { computed, reactive, ref, watch } from 'vue'
 import { useSessionStore } from '../../../app/stores/session'
 import BaseSelectControl from '../../../design-system/BaseSelectControl.vue'
 import { getPrimaryName } from '../../../shared/domain/personNames'
+import {
+  formatCertaintyAndTraditionBadge,
+  relationshipCertaintyLabels,
+} from '../../../shared/domain/relationTypes'
 import type {
   AttachmentLink,
   Attachment,
@@ -13,13 +17,16 @@ import type {
   PersonMergeChoices,
   PersonMergeResult,
   Place,
+  RelationType,
   Relationship,
+  RelationshipCertainty,
   RelationshipConflictChoice,
   RelationshipMergeField,
   Source,
   UUID,
 } from '../../../shared/domain/types'
 import { useBranchloomRepository } from '../../../shared/repository/injection'
+import { relationshipTypeLabel } from '../../relationships/composables/useRelationshipEditor'
 import {
   collectRelationshipMergeConflicts,
   createPersonMergePreview,
@@ -28,20 +35,23 @@ import {
   type RelationshipMergeConflict,
 } from '../model/mergePeople'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   open: boolean
   keepPersonId: UUID
   removePersonId: UUID
   expectedRevision?: number
   people: Person[]
   relationships: Relationship[]
+  relationTypes?: RelationType[]
   events: FamilyEvent[]
   citations: Citation[]
   attachmentLinks: AttachmentLink[]
   attachments: Attachment[]
   places: Place[]
   sources: Source[]
-}>()
+}>(), {
+  relationTypes: () => [],
+})
 const emit = defineEmits<{ cancel: []; merged: [result: PersonMergeResult] }>()
 const repository = useBranchloomRepository()
 const session = useSessionStore()
@@ -82,6 +92,24 @@ const keep = computed(() => personById.value.get(props.keepPersonId))
 const remove = computed(() => personById.value.get(props.removePersonId))
 const placeById = computed(() => new Map(props.places.map((place) => [place.id, place.name])))
 const sourceById = computed(() => new Map(props.sources.map((source) => [source.id, source.title])))
+const relationTypeById = computed(() => new Map(props.relationTypes.map((item) => [item.id, item])))
+
+const relationshipFieldLabels: Record<RelationshipMergeField, string> = {
+  get start() { return t('开始日期') },
+  get end() { return t('结束日期') },
+  get placeId() { return t('地点') },
+  get notes() { return t('备注') },
+  get certainty() { return t('确定性') },
+  get tradition() { return t('传承／版本说明') },
+}
+
+function relationshipSummaryLabel(relationship: Relationship): string {
+  const typeText = relationshipTypeLabel(relationship, relationTypeById.value)
+  const fromName = personName(personById.value.get(relationship.fromPersonId))
+  const toName = personName(personById.value.get(relationship.toPersonId))
+  const badge = formatCertaintyAndTraditionBadge(relationship.certainty, relationship.tradition)
+  return `${typeText}（${fromName} — ${toName}）${badge ? ` ${badge}` : ''}`
+}
 
 function reset() {
   for (const key of choiceKeys) choices[key] = 'auto'
@@ -126,12 +154,16 @@ function isConflict(key: ChoiceKey): boolean {
   return left !== undefined && right !== undefined && JSON.stringify(left) !== JSON.stringify(right)
 }
 
-function familyIds(personId: UUID, kind: 'parents' | 'partners' | 'children'): UUID[] {
+function familyIds(personId: UUID, kind: 'parents' | 'partners' | 'children' | 'associations'): UUID[] {
   const ids = new Set<UUID>()
   for (const relationship of props.relationships) {
     if (kind === 'parents' && relationship.category === 'parent' && relationship.toPersonId === personId) ids.add(relationship.fromPersonId)
     if (kind === 'children' && relationship.category === 'parent' && relationship.fromPersonId === personId) ids.add(relationship.toPersonId)
     if (kind === 'partners' && relationship.category === 'partner') {
+      if (relationship.fromPersonId === personId) ids.add(relationship.toPersonId)
+      if (relationship.toPersonId === personId) ids.add(relationship.fromPersonId)
+    }
+    if (kind === 'associations' && relationship.category === 'association') {
       if (relationship.fromPersonId === personId) ids.add(relationship.toPersonId)
       if (relationship.toPersonId === personId) ids.add(relationship.fromPersonId)
     }
@@ -172,6 +204,7 @@ const relatedAttachmentLinks = computed(() => {
 })
 const dependencyConstraints = computed(() => derivePersonMergeDependencyConstraints({
   relationships: props.relationships,
+  relationTypes: props.relationTypes,
   citations: props.citations,
   attachmentLinks: props.attachmentLinks,
 }, {
@@ -201,6 +234,7 @@ const relationshipConflicts = computed<RelationshipMergeConflict[]>(() => {
     props.keepPersonId,
     props.removePersonId,
     storedRelationshipChoices(),
+    props.relationTypes,
   )
 })
 
@@ -218,6 +252,10 @@ function relationshipFieldText(relationship: Relationship, field: RelationshipMe
     return date?.display || JSON.stringify(date)
   }
   if (field === 'placeId') return placeById.value.get(value as UUID) ?? String(value)
+  if (field === 'certainty') {
+    return value ? relationshipCertaintyLabels[value as RelationshipCertainty] : t('未填写')
+  }
+  if (field === 'tradition') return value ? String(value) : t('未填写')
   return String(value)
 }
 
@@ -276,6 +314,7 @@ const preview = computed(() => {
   return createPersonMergePreview({
     people: props.people,
     relationships: props.relationships,
+    relationTypes: props.relationTypes,
     events: props.events,
     citations: props.citations,
     attachmentLinks: props.attachmentLinks,
@@ -360,11 +399,12 @@ async function confirmMerge() {
           <div class="row"><b>{{ t('父母') }}</b><span>{{ peopleText(familyIds(keep.id, 'parents')) }}</span><span>{{ peopleText(familyIds(remove.id, 'parents')) }}</span><span>{{ t('安全重连') }}</span></div>
           <div class="row"><b>{{ t('伴侣') }}</b><span>{{ peopleText(familyIds(keep.id, 'partners')) }}</span><span>{{ peopleText(familyIds(remove.id, 'partners')) }}</span><span>{{ t('安全重连') }}</span></div>
           <div class="row"><b>{{ t('子女') }}</b><span>{{ peopleText(familyIds(keep.id, 'children')) }}</span><span>{{ peopleText(familyIds(remove.id, 'children')) }}</span><span>{{ t('安全重连') }}</span></div>
-          <div v-for="relationship in relatedRelationships" :key="relationship.id" class="preserve-option"><label><input :name="`retain-relationship-${relationship.id}`" type="checkbox" :checked="retainedRelationshipIds.includes(relationship.id)" @change="retainedRelationshipIds = toggle(retainedRelationshipIds, relationship.id, ($event.target as HTMLInputElement).checked)">{{ t('保留关系 {0}', [relationship.id]) }}</label></div>
+          <div class="row"><b>{{ t('关联关系') }}</b><span>{{ peopleText(familyIds(keep.id, 'associations')) }}</span><span>{{ peopleText(familyIds(remove.id, 'associations')) }}</span><span>{{ t('安全重连') }}</span></div>
+          <div v-for="relationship in relatedRelationships" :key="relationship.id" class="preserve-option"><label><input :name="`retain-relationship-${relationship.id}`" type="checkbox" :checked="retainedRelationshipIds.includes(relationship.id)" @change="retainedRelationshipIds = toggle(retainedRelationshipIds, relationship.id, ($event.target as HTMLInputElement).checked)">{{ t('保留关系 {0}', [relationship.id]) }} · {{ relationshipSummaryLabel(relationship) }}</label></div>
           <div v-for="conflict in relationshipConflicts" :key="conflict.key" class="relationship-conflict">
-            <strong>{{ t('关系字段冲突：{0} / {1}', [conflict.left.id, conflict.right.id]) }}</strong>
+            <strong>{{ t('关系字段冲突：{0} / {1}', [conflict.left.id, conflict.right.id]) }} · {{ relationshipTypeLabel(conflict.left, relationTypeById) }}</strong>
             <label v-for="field in conflict.fields" :key="field">
-              {{ field }}
+              <span>{{ relationshipFieldLabels[field] }}</span>
               <BaseSelectControl>
                 <select
                   :name="`relationship-choice-${field}-${[conflict.left.id, conflict.right.id].sort().join('-')}`"

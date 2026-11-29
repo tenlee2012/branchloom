@@ -3,7 +3,7 @@
 通过共享 Rust 应用核心离线访问 Branchloom 的原生命令行工具。桌面端和 CLI 使用同一个
 `branchloom-core::ApplicationService`、SQLite Schema 和存储实现。
 
-编印方案属于项目的可选 `publicationPlans` 字段，随完整项目导入、导出和同步保留。新导出使用项目格式 `1.1.0`，仍可读取 `1.0.0`；共享数据库升级到 schema 6，CLI contract version 仍为 `3`。编印方案编辑及 PDF 生成入口在应用的“编印族谱”页面，当前没有公开的 PDF CLI 命令，也不通过 CLI `project update` 编辑此字段。
+编印方案属于项目的可选 `publicationPlans` 字段，展示风格属于项目的可选 `displayStyle` 字段，自定义关系词表保存为项目的 `RelationType` 实体，三者均随完整项目导入、导出和同步保留。新导出使用项目格式 `1.2.0`（并在根清单声明 `requiredFeatures: ["relation-types"]`），仍可读取 `1.0.0` 与 `1.1.0`；共享数据库升级到 schema 8（包含 `0008_project_display_style.sql`），CLI contract version 仍为 `3`。编印方案编辑及 PDF 生成入口在应用的“编印族谱”页面，当前没有公开的 PDF CLI 命令，`publicationPlans` 与 `displayStyle` 均不通过 CLI `project update` 编辑（更新项目名称或简介时保留既有值）。
 
 共享核心内置的 Noto Serif CJK 字体版权声明及 OFL 许可，随 CLI 旁的安装回执 `thirdPartyNotices` 字段一并提供；应用内也可在“编印族谱”的纸张设置中查看。
 
@@ -130,24 +130,54 @@ Skill 的交互确认与自主增量导入规则统一维护在 [SKILL.md](../..
 于同一项目。日期边界只接受 `YYYY`、`YYYY-MM` 或 `YYYY-MM-DD`，核心会校验真实日历日期、
 精度所需边界和日期范围顺序。写入仍遵循相同的预览与 `etag` 提交流程。
 
-## 关系、来源与引文写入
+## 关系类型、关系、来源与引文写入
 
-三类资源分别通过以下命令公开写入 Schema：
+四类资源分别通过以下命令公开写入 Schema：
 
 ```bash
+branchloom relation-type describe --output json
 branchloom relationship describe --output json
 branchloom source describe --output json
 branchloom citation describe --output json
 ```
 
-关系使用 `relationship add`。`category: parent` 支持 `biological`、`adoptive`、`step`、
-`guardian`；`category: partner` 支持 `engaged`、`married`、`partner`、`separated`、
-`divorced`。任何关系变更均为高风险写入，提交时还需要预览返回的
-`destructiveConfirmation`。
+### 自定义关系类型（`relation-type`）
+
+项目级自定义关系词表支持 `describe`、`list`、`get`、`create`、`update`、`delete`、`usage`
+与 `import-preset`：
+
+```bash
+# 导入内置离线预设词表（general-clan / myth-literature；同名自动幂等跳过）
+branchloom relation-type import-preset \
+  --project <project-id> --preset myth-literature --output json
+branchloom relation-type import-preset \
+  --project <project-id> --preset myth-literature \
+  --apply --if-match <etag> --output json
+
+# 查看引用统计
+branchloom relation-type usage \
+  --project <project-id> --id <relation-type-id> --output json
+```
+
+`create`、`update`、`delete` 和 `import-preset` 均遵循默认预览与 `--apply --if-match <etag>`
+协议，成功写入返回 `changeSetId`。被活动关系引用时，禁止修改 `topology` 或 `direction`，
+且硬删除会被核心以错误码 `RELATION_TYPE_IN_USE`（退出码 `4`）拒绝；无关系引用时，`delete`
+仍需传入预览返回的 `--confirm-destructive <token>`。
+
+### 关系、来源与引文
+
+关系使用 `relationship add`、`update`、`remove`。`category: parent` 支持 `biological`、
+`adoptive`、`step`、`guardian`、`custom`；`category: partner` 支持 `engaged`、`married`、
+`partner`、`separated`、`divorced`、`custom`；`category: association` 固定为
+`type: custom`。当且仅当 `type: custom` 时必须提供同项目已存在的 `relationTypeId`（且
+`category == topology`）。可选字段 `certainty`（`confirmed | disputed | legendary`）与
+`tradition`（上限 120 字符）用于标注考据确定性或文献/神话异说。同一对人物可并存多条不同
+语义的关系，对称关系端点由核心按字典序归一化。任何关系变更均为高风险写入，提交时还需要
+预览返回的 `destructiveConfirmation`。
 
 来源的 `type` 支持 `book`、`archive`、`web`、`interview`、`other`。引文使用来源稳定 ID，
 并通过 `targetType` 和 `targetId` 指向 `person`、`relationship`、`event` 或 `career`。
-关系涉及的人物、地点和来源，以及引文的来源与目标，都必须存在于同一项目。
+关系涉及的人物、关系类型、地点和来源，以及引文的来源与目标，都必须存在于同一项目。
 
 ## 地点 GPS 坐标
 
@@ -223,7 +253,9 @@ branchloom batch run \
 ```
 
 所有动作在共享 Rust 核心的一个事务中提交，只增加一次数据 revision，并形成一个
-change-set。任一人物、关系或引用校验失败时，整批都不会写入。单批最多 100 项，JSON
+change-set。`relationship/add` 支持引用同项目内已存在的 `relationTypeId` 创建自定义亲子、
+伴侣或关联关系（可附带 `certainty`、`tradition`），但不会隐式创建新的 `RelationType`。
+任一人物、关系或引用校验失败时，整批都不会写入。单批最多 100 项，JSON
 文件最大 10 MiB；不支持 stdin、更新、覆盖或删除动作。
 
 ## 设置人物头像
@@ -290,8 +322,10 @@ branchloom project import --source /absolute/family.ged \
 ```
 
 GEDCOM 导入会新建具有稳定 ID 的项目；再次导入同一 Branchloom 导出的 GEDCOM 时，需要
-`--overwrite` 和危险确认才能替换同 ID 项目。响应中的 `summary` 会列出人物、关系、地点
-数量及兼容性警告。完整保留来源、附件和 Branchloom 扩展资料仍应使用 `.blp`。
+`--overwrite` 和危险确认才能替换同 ID 项目。GEDCOM 导出不写入自定义关系词表及
+`association` / 自定义类型关系；预览与提交响应中的 `summary` 均会列出人物、关系、地点
+数量、`skippedCustomRelationships`、`skippedRelationTypes` 及兼容性警告。完整保留自定义
+关系词表、来源、附件和 Branchloom 扩展资料仍应使用 `.blp`。
 
 ## 手动快照
 

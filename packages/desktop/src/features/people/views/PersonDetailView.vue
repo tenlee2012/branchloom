@@ -14,6 +14,7 @@ import type {
   Organization,
   Person,
   Place,
+  RelationType,
   Relationship,
   Source,
 } from '../../../shared/domain/types'
@@ -35,6 +36,7 @@ const person = ref<Person>()
 const projectPeople = ref<Person[]>([])
 const relationships = ref<Relationship[]>([])
 const projectRelationships = ref<Relationship[]>([])
+const relationTypes = ref<RelationType[]>([])
 const careers = ref<CareerRecord[]>([])
 const organizations = ref<Organization[]>([])
 const places = ref<Place[]>([])
@@ -47,6 +49,7 @@ const loadState = ref<'loading' | 'ready' | 'error'>('loading')
 const loadError = ref('')
 const relationshipEditorOpen = ref(false)
 const selectedRelationship = ref<Relationship>()
+const relationshipInitialCategory = ref<Relationship['category'] | undefined>(undefined)
 const quickAddOpen = ref(false)
 const careerEditorOpen = ref(false)
 const selectedCareer = ref<CareerRecord>()
@@ -78,6 +81,7 @@ async function loadPerson(expectedProjectId: string, expectedPersonId: string) {
   projectPeople.value = []
   relationships.value = []
   projectRelationships.value = []
+  relationTypes.value = []
   careers.value = []
   organizations.value = []
   places.value = []
@@ -90,6 +94,7 @@ async function loadPerson(expectedProjectId: string, expectedPersonId: string) {
   loadError.value = ''
   relationshipEditorOpen.value = false
   selectedRelationship.value = undefined
+  relationshipInitialCategory.value = undefined
   quickAddOpen.value = false
   careerEditorOpen.value = false
   selectedCareer.value = undefined
@@ -101,6 +106,7 @@ async function loadPerson(expectedProjectId: string, expectedPersonId: string) {
       personResult,
       peopleResult,
       relationshipsResult,
+      relationTypesResult,
       careersResult,
       organizationsResult,
       placesResult,
@@ -113,6 +119,7 @@ async function loadPerson(expectedProjectId: string, expectedPersonId: string) {
       repository.getPerson(expectedPersonId),
       repository.listPeople(expectedProjectId, { page: 1, pageSize: 500, sort: 'name' }),
       repository.listRelationships(expectedProjectId),
+      repository.listRelationTypes(expectedProjectId),
       repository.listCareers(expectedProjectId, expectedPersonId),
       repository.listOrganizations(expectedProjectId),
       repository.listPlaces(expectedProjectId),
@@ -160,6 +167,7 @@ async function loadPerson(expectedProjectId: string, expectedPersonId: string) {
     projectRelationships.value = relationshipsResult.status === 'fulfilled'
       ? relationshipsResult.value
       : relatedRelationships
+    relationTypes.value = relationTypesResult.status === 'fulfilled' ? relationTypesResult.value : []
     careers.value = relatedCareers
     organizations.value = organizationsResult.status === 'fulfilled' ? organizationsResult.value : []
     places.value = placesResult.status === 'fulfilled' ? placesResult.value : []
@@ -263,10 +271,14 @@ function applyRelationship(saved: Relationship) {
   const index = relationships.value.findIndex(({ id }) => id === saved.id)
   if (index < 0) relationships.value.push(saved)
   else relationships.value[index] = saved
+  const projectIndex = projectRelationships.value.findIndex(({ id }) => id === saved.id)
+  if (projectIndex < 0) projectRelationships.value.push(saved)
+  else projectRelationships.value[projectIndex] = saved
 }
 
 function removeRelationship(relationshipId: string) {
   relationships.value = relationships.value.filter(({ id }) => id !== relationshipId)
+  projectRelationships.value = projectRelationships.value.filter(({ id }) => id !== relationshipId)
   closeRelationshipEditor()
 }
 
@@ -283,17 +295,26 @@ function applyRelative(savedPerson: Person, savedRelationship: Relationship, add
 
 function openNewRelationship() {
   selectedRelationship.value = undefined
+  relationshipInitialCategory.value = undefined
+  relationshipEditorOpen.value = true
+}
+
+function openNewAssociation() {
+  selectedRelationship.value = undefined
+  relationshipInitialCategory.value = 'association'
   relationshipEditorOpen.value = true
 }
 
 function openRelationship(relationship: Relationship) {
   selectedRelationship.value = relationship
+  relationshipInitialCategory.value = undefined
   relationshipEditorOpen.value = true
 }
 
 function closeRelationshipEditor() {
   relationshipEditorOpen.value = false
   selectedRelationship.value = undefined
+  relationshipInitialCategory.value = undefined
 }
 
 function openNewCareer() {
@@ -362,6 +383,7 @@ onBeforeUnmount(() => {
       :people="projectPeople"
       :relationships="relationships"
       :project-relationships="projectRelationships"
+      :relation-types="relationTypes"
       :careers="careers"
       :organizations="organizations"
       :places="places"
@@ -373,6 +395,7 @@ onBeforeUnmount(() => {
       @edit="editPerson"
       @delete="openDelete"
       @add-relationship="openNewRelationship"
+      @add-association="openNewAssociation"
       @quick-add-relative="quickAddOpen = true"
       @query-kinship="router.push({ name: 'project-kinship', params: { projectId }, query: { from: person.id, returnTo: route.fullPath } })"
       @edit-relationship="openRelationship"
@@ -421,6 +444,7 @@ onBeforeUnmount(() => {
       :open="relationshipEditorOpen"
       :project-id="projectId"
       :person="person"
+      :initial-category="relationshipInitialCategory"
       v-bind="selectedRelationship ? { relationship: selectedRelationship } : {}"
       @close="closeRelationshipEditor"
       @saved="applyRelationship"

@@ -1,25 +1,30 @@
 <script setup lang="ts">
 import { localizeSystemMessage, t } from '../../../shared/i18n'
+import { IconArrowsExchange } from '@tabler/icons-vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useSessionStore } from '../../../app/stores/session'
 import BaseButton from '../../../design-system/BaseButton.vue'
 import BaseDialog from '../../../design-system/BaseDialog.vue'
 import BaseField from '../../../design-system/BaseField.vue'
 import BaseSelectControl from '../../../design-system/BaseSelectControl.vue'
+import { getPrimaryName } from '../../../shared/domain/personNames'
+import { formatRelationTypeSentence } from '../../../shared/domain/relationTypes'
 import type {
-  ParentRelation,
-  PartnerRelation,
+  BuiltinParentRelation,
+  BuiltinPartnerRelation,
   Person,
+  RelationType,
   Relationship,
 } from '../../../shared/domain/types'
-import { getPrimaryName } from '../../../shared/domain/personNames'
 import { useBranchloomRepository } from '../../../shared/repository/injection'
 import {
+  CUSTOM_TYPE_PREFIX,
   createRelationshipId,
   parentRelationshipOptions,
   partnerRelationshipOptions,
   relationshipDisplayLabel,
 } from '../composables/useRelationshipEditor'
+import RelationTypeLinePreview from './RelationTypeLinePreview.vue'
 
 type QuickRelativePreset = 'parent' | 'partner' | 'child' | 'custom'
 
@@ -37,18 +42,19 @@ const repository = useBranchloomRepository()
 const session = useSessionStore()
 const relativeName = ref('')
 const category = ref<Relationship['category']>('parent')
-const parentType = ref<ParentRelation | ''>('')
-const partnerType = ref<PartnerRelation | ''>('')
+const selectedType = ref('')
 const direction = ref<'relative-is-parent' | 'current-is-parent'>('relative-is-parent')
+const relationTypes = ref<RelationType[]>([])
 const currentParentOnly = '__current-parent-only__'
 const additionalParentId = ref('')
-const additionalParentType = ref<ParentRelation | ''>('')
+const additionalParentType = ref('')
 const additionalParentError = ref('')
 const additionalParentTypeError = ref('')
 const parentCandidates = ref<Array<{ person: Person; label: string }>>([])
 const loadingParents = ref(false)
 const parentLoadFailure = ref('')
 let parentRequest = 0
+let relationTypesRequest = 0
 const saving = ref(false)
 const validationError = ref('')
 const relationshipTypeError = ref('')
@@ -56,10 +62,36 @@ const saveFailure = ref('')
 const confirmClose = ref(false)
 const baseline = ref('')
 const dirty = computed(() => draftFingerprint() !== baseline.value)
-const typeOptions = computed(() => category.value === 'parent'
-  ? parentRelationshipOptions
-  : partnerRelationshipOptions)
+const builtinTypeOptions = computed(() => {
+  if (category.value === 'parent') return parentRelationshipOptions
+  if (category.value === 'partner') return partnerRelationshipOptions
+  return []
+})
+const customTypeOptions = computed(() =>
+  relationTypes.value.filter((item) => item.topology === category.value))
+const customParentTypes = computed(() =>
+  relationTypes.value.filter((item) => item.topology === 'parent'))
+const selectedRelationType = computed<RelationType | undefined>(() => {
+  if (!selectedType.value.startsWith(CUSTOM_TYPE_PREFIX)) return undefined
+  const id = selectedType.value.slice(CUSTOM_TYPE_PREFIX.length)
+  return customTypeOptions.value.find((item) => item.id === id)
+})
+const isDirected = computed(() => {
+  if (category.value === 'parent') return true
+  if (category.value === 'partner') return false
+  return selectedRelationType.value?.direction === 'directed'
+})
 const personName = computed(() => getPrimaryName(props.person))
+const previewSentence = computed(() => {
+  if (!selectedRelationType.value) return ''
+  const otherName = relativeName.value.trim() || t('关联人物')
+  const currentIsFrom = direction.value === 'current-is-parent'
+  return formatRelationTypeSentence(
+    selectedRelationType.value,
+    currentIsFrom ? personName.value : otherName,
+    currentIsFrom ? otherName : personName.value,
+  )
+})
 const addingChild = computed(() => category.value === 'parent' && direction.value === 'current-is-parent')
 const additionalParent = computed(() => parentCandidates.value.find(({ person }) => person.id === additionalParentId.value)?.person)
 const dialogTitle = computed(() => {
@@ -72,10 +104,31 @@ const dialogDescription = computed(() => props.preset === 'custom'
   ? t('创建一个新人物，并设置其与当前人物的关系。')
   : t('快捷项已带入关系方向，请补充姓名并确认关系性质。'))
 
+async function loadRelationTypes() {
+  const request = ++relationTypesRequest
+  const projectId = props.projectId
+  try {
+    const loaded = await repository.listRelationTypes(projectId)
+    if (request === relationTypesRequest && projectId === props.projectId) {
+      relationTypes.value = loaded
+    }
+  } catch {
+    if (request === relationTypesRequest) relationTypes.value = []
+  }
+}
+
 watch(() => [props.open, props.person.id, props.projectId, props.preset] as const, ([open]) => {
-  if (open) reset()
-  else confirmClose.value = false
+  if (open) {
+    reset()
+    void loadRelationTypes()
+  } else {
+    confirmClose.value = false
+  }
 }, { immediate: true })
+
+watch(category, () => {
+  selectedType.value = ''
+})
 
 watch(() => [props.open && addingChild.value, props.person.id, props.projectId] as const, ([active]) => {
   parentRequest += 1
@@ -95,7 +148,10 @@ watch(additionalParentId, () => {
   additionalParentTypeError.value = ''
 })
 
-onBeforeUnmount(() => { parentRequest += 1 })
+onBeforeUnmount(() => {
+  parentRequest += 1
+  relationTypesRequest += 1
+})
 
 async function loadParentCandidates() {
   const request = ++parentRequest
@@ -104,7 +160,10 @@ async function loadParentCandidates() {
   loadingParents.value = true
   parentLoadFailure.value = ''
   try {
-    const relationships = await repository.listRelationships(projectId)
+    const [relationships, loadedRelationTypes] = await Promise.all([
+      repository.listRelationships(projectId),
+      repository.listRelationTypes(projectId).catch(() => relationTypes.value),
+    ])
     const labelsByPerson = new Map<string, Set<string>>()
     for (const relationship of relationships) {
       if (relationship.projectId !== projectId || relationship.category !== 'partner'
@@ -112,7 +171,7 @@ async function loadParentCandidates() {
       const relativeId = relationship.fromPersonId === personId ? relationship.toPersonId : relationship.fromPersonId
       if (relativeId === personId) continue
       const labels = labelsByPerson.get(relativeId) ?? new Set<string>()
-      labels.add(relationshipDisplayLabel(relationship, personId))
+      labels.add(relationshipDisplayLabel(relationship, personId, undefined, loadedRelationTypes))
       labelsByPerson.set(relativeId, labels)
     }
     const people = await Promise.all([...labelsByPerson.keys()].map((id) => repository.getPerson(id)))
@@ -133,8 +192,7 @@ async function loadParentCandidates() {
 function reset() {
   relativeName.value = ''
   category.value = props.preset === 'partner' ? 'partner' : 'parent'
-  parentType.value = ''
-  partnerType.value = ''
+  selectedType.value = ''
   direction.value = props.preset === 'child' ? 'current-is-parent' : 'relative-is-parent'
   additionalParentId.value = ''
   additionalParentType.value = ''
@@ -150,12 +208,16 @@ function draftFingerprint(): string {
   return JSON.stringify({
     relativeName: relativeName.value,
     category: category.value,
-    parentType: parentType.value,
-    partnerType: partnerType.value,
+    selectedType: selectedType.value,
     direction: direction.value,
     additionalParentId: addingChild.value ? additionalParentId.value : '',
     additionalParentType: addingChild.value ? additionalParentType.value : '',
   })
+}
+
+function flipDirection() {
+  if (!isDirected.value) return
+  direction.value = direction.value === 'current-is-parent' ? 'relative-is-parent' : 'current-is-parent'
 }
 
 function requestClose() {
@@ -184,15 +246,36 @@ function createDrafts(name: string): { person: Person; relationship: Relationshi
     updatedAt: new Date().toISOString(),
   }
   const relationshipId = createRelationshipId('relationship')
+  if (!selectedType.value) throw new Error(t('请选择关系性质。'))
+  const isCustom = selectedType.value.startsWith(CUSTOM_TYPE_PREFIX)
+  const customId = isCustom ? selectedType.value.slice(CUSTOM_TYPE_PREFIX.length) : undefined
+
+  if (category.value === 'association') {
+    if (!customId) throw new Error(t('请选择关系性质。'))
+    return {
+      person,
+      relationship: {
+        id: relationshipId,
+        projectId: props.projectId,
+        category: 'association',
+        type: 'custom',
+        relationTypeId: customId,
+        fromPersonId: direction.value === 'current-is-parent' ? props.person.id : personId,
+        toPersonId: direction.value === 'current-is-parent' ? personId : props.person.id,
+        notes: '',
+        sourceIds: [],
+      },
+    }
+  }
   if (category.value === 'partner') {
-    if (!partnerType.value) throw new Error(t('请选择关系性质。'))
     return {
       person,
       relationship: {
         id: relationshipId,
         projectId: props.projectId,
         category: 'partner',
-        type: partnerType.value,
+        type: isCustom ? 'custom' : selectedType.value as BuiltinPartnerRelation,
+        ...(customId ? { relationTypeId: customId } : {}),
         fromPersonId: props.person.id,
         toPersonId: personId,
         notes: '',
@@ -200,14 +283,14 @@ function createDrafts(name: string): { person: Person; relationship: Relationshi
       },
     }
   }
-  if (!parentType.value) throw new Error(t('请选择关系性质。'))
   return {
     person,
     relationship: {
       id: relationshipId,
       projectId: props.projectId,
       category: 'parent',
-      type: parentType.value,
+      type: isCustom ? 'custom' : selectedType.value as BuiltinParentRelation,
+      ...(customId ? { relationTypeId: customId } : {}),
       fromPersonId: direction.value === 'relative-is-parent' ? personId : props.person.id,
       toPersonId: direction.value === 'relative-is-parent' ? props.person.id : personId,
       notes: '',
@@ -226,7 +309,7 @@ async function submit() {
   if (!name) {
     validationError.value = t('请填写人物姓名。')
   }
-  if (!(category.value === 'parent' ? parentType.value : partnerType.value)) {
+  if (!selectedType.value) {
     relationshipTypeError.value = t('请选择关系性质。')
   }
   if (addingChild.value && parentCandidates.value.length) {
@@ -239,12 +322,15 @@ async function submit() {
   }
   if (validationError.value || relationshipTypeError.value || additionalParentError.value || additionalParentTypeError.value) return
   const drafts = createDrafts(name)
+  const additionalIsCustom = additionalParentType.value.startsWith(CUSTOM_TYPE_PREFIX)
+  const additionalCustomId = additionalIsCustom ? additionalParentType.value.slice(CUSTOM_TYPE_PREFIX.length) : undefined
   const additionalRelationships: Relationship[] = addingChild.value && additionalParent.value && additionalParentType.value
     ? [{
       id: createRelationshipId('relationship'),
       projectId: props.projectId,
       category: 'parent',
-      type: additionalParentType.value,
+      type: additionalIsCustom ? 'custom' : additionalParentType.value as BuiltinParentRelation,
+      ...(additionalCustomId ? { relationTypeId: additionalCustomId } : {}),
       fromPersonId: additionalParent.value.id,
       toPersonId: drafts.person.id,
       notes: '',
@@ -296,10 +382,13 @@ async function submit() {
 
       <div class="quick-relative__grid">
         <BaseField id="quick-relative-category" :label="t('关系大类')">
-          <BaseSelectControl><select id="quick-relative-category" v-model="category" name="category">
+          <BaseSelectControl>
+            <select id="quick-relative-category" v-model="category" name="category">
               <option value="parent">{{ t('亲子与照护') }}</option>
               <option value="partner">{{ t('伴侣') }}</option>
-            </select></BaseSelectControl>
+              <option value="association">{{ t('关联关系') }}</option>
+            </select>
+          </BaseSelectControl>
         </BaseField>
         <BaseField
           id="quick-relative-type"
@@ -310,39 +399,77 @@ async function submit() {
         >
           <BaseSelectControl>
             <select
-              v-if="category === 'parent'"
               id="quick-relative-type"
-              v-model="parentType"
+              v-model="selectedType"
               name="relationshipType"
               required
               :aria-describedby="describedBy"
               :aria-invalid="invalid || undefined"
             >
               <option value="" disabled>{{ t('请选择关系性质') }}</option>
-              <option v-for="option in typeOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
-            </select>
-            <select
-              v-else
-              id="quick-relative-type"
-              v-model="partnerType"
-              name="relationshipType"
-              required
-              :aria-describedby="describedBy"
-              :aria-invalid="invalid || undefined"
-            >
-              <option value="" disabled>{{ t('请选择关系性质') }}</option>
-              <option v-for="option in typeOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+              <template v-if="category === 'association'">
+                <option
+                  v-for="item in customTypeOptions"
+                  :key="item.id"
+                  :value="`${CUSTOM_TYPE_PREFIX}${item.id}`"
+                >
+                  {{ item.name }}
+                </option>
+              </template>
+              <template v-else>
+                <optgroup :label="t('内置类型')">
+                  <option
+                    v-for="option in builtinTypeOptions"
+                    :key="option.value"
+                    :value="option.value"
+                  >
+                    {{ option.label }}
+                  </option>
+                </optgroup>
+                <optgroup v-if="customTypeOptions.length" :label="t('自定义类型')">
+                  <option
+                    v-for="item in customTypeOptions"
+                    :key="item.id"
+                    :value="`${CUSTOM_TYPE_PREFIX}${item.id}`"
+                  >
+                    {{ item.name }}
+                  </option>
+                </optgroup>
+              </template>
             </select>
           </BaseSelectControl>
         </BaseField>
       </div>
 
       <BaseField v-if="category === 'parent'" id="quick-relative-direction" :label="t('关系方向')">
-        <BaseSelectControl><select id="quick-relative-direction" v-model="direction" name="direction">
+        <BaseSelectControl>
+          <select id="quick-relative-direction" v-model="direction" name="direction">
             <option value="relative-is-parent">{{ t('新人物是当前人物的父母或监护人') }}</option>
             <option value="current-is-parent">{{ t('当前人物是新人物的父母或监护人') }}</option>
-          </select></BaseSelectControl>
+          </select>
+        </BaseSelectControl>
       </BaseField>
+
+      <div v-if="previewSentence && selectedRelationType" class="quick-relative__preview" role="status">
+        <div class="quick-relative__preview-copy">
+          <RelationTypeLinePreview
+            :line-style="selectedRelationType.lineStyle"
+            :color-token="selectedRelationType.colorToken"
+            :direction="selectedRelationType.direction"
+            compact
+          />
+          <span>{{ previewSentence }}</span>
+        </div>
+        <BaseButton
+          v-if="isDirected"
+          :name="t('反转方向')"
+          variant="secondary"
+          size="sm"
+          @click="flipDirection"
+        >
+          <IconArrowsExchange :size="16" aria-hidden="true" />{{ t('反转方向') }}
+        </BaseButton>
+      </div>
 
       <section v-if="addingChild" class="quick-relative__parents" :aria-label="t('子女的家长关联')">
         <p v-if="loadingParents" role="status">{{ t('正在读取另一位家长的候选资料…') }}</p>
@@ -395,6 +522,13 @@ async function submit() {
               >
                 <option value="" disabled>{{ t('请选择关系性质') }}</option>
                 <option v-for="option in parentRelationshipOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+                <option
+                  v-for="item in customParentTypes"
+                  :key="item.id"
+                  :value="`${CUSTOM_TYPE_PREFIX}${item.id}`"
+                >
+                  {{ item.name }}
+                </option>
               </select>
             </BaseSelectControl>
           </BaseField>
@@ -433,6 +567,8 @@ async function submit() {
 .quick-relative { display: grid; gap: var(--space-4); }
 .quick-relative__grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-4); }
 .quick-relative input { box-sizing: border-box; width: 100%; min-height: 2.5rem; padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-sm); background: var(--color-surface); color: var(--color-text); }
+.quick-relative__preview { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-sm); background: var(--color-muted-surface); }
+.quick-relative__preview-copy { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-weight: 600; }
 .quick-relative__error { padding: var(--space-3); border-radius: var(--radius-sm); background: var(--color-danger-surface); color: var(--color-danger); }
 .quick-relative__error p { margin-bottom: 0; }
 .quick-relative__actions { display: flex; justify-content: flex-end; gap: var(--space-3); }

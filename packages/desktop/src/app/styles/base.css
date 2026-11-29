@@ -65,6 +65,34 @@ select:not(.visually-hidden) {
   appearance: none;
 }
 
+input:not([type='checkbox']):not([type='radio']):not([type='range']),
+select,
+textarea {
+  border-color: var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+}
+
+option {
+  background-color: var(--color-surface);
+  color: var(--color-text);
+}
+
+dialog {
+  border-color: var(--color-border);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+}
+
+:root[data-app-theme='obsidian'] .mobile-navigation__panel {
+  background: var(--color-sidebar-bg);
+}
+
+:root[data-app-theme='obsidian'] .page-back-link--content,
+:root[data-app-theme='obsidian'] .project-management-tabs {
+  background: var(--color-surface);
+}
+
 button,
 [href],
 input,

@@ -1,3 +1,4 @@
+import { relationshipUniquenessKey } from './relationships'
 import type {
   Attachment,
   AttachmentLink,
@@ -9,6 +10,7 @@ import type {
   PersonMergeChoices,
   PersonMergeSide,
   PersonMergeSummary,
+  RelationType,
   Relationship,
   RelationshipConflictChoice,
   RelationshipMergeField,
@@ -18,6 +20,7 @@ import type {
 export interface PersonMergeContext {
   people: Person[]
   relationships: Relationship[]
+  relationTypes?: RelationType[]
   events: FamilyEvent[]
   citations: Citation[]
   attachmentLinks: AttachmentLink[]
@@ -127,17 +130,20 @@ function mergeRelationshipDetails(kept: Relationship, duplicate: Relationship): 
     end: kept.end ?? duplicate.end,
     placeId: kept.placeId ?? duplicate.placeId,
     notes: kept.notes || duplicate.notes,
+    certainty: kept.certainty ?? duplicate.certainty,
+    tradition: kept.tradition || duplicate.tradition,
     sourceIds: [...new Set([...(kept.sourceIds ?? []), ...(duplicate.sourceIds ?? [])])],
   }
 }
 
 function relationshipFieldValue(relationship: Relationship, field: RelationshipMergeField): unknown {
   const value = relationship[field]
-  return field === 'notes' && !value ? undefined : value
+  if ((field === 'notes' || field === 'tradition') && !value) return undefined
+  return value
 }
 
 function relationshipConflictFields(left: Relationship, right: Relationship): RelationshipMergeField[] {
-  return (['start', 'end', 'placeId', 'notes'] as const).filter((field) => {
+  return (['start', 'end', 'placeId', 'notes', 'certainty', 'tradition'] as const).filter((field) => {
     const first = relationshipFieldValue(left, field)
     const second = relationshipFieldValue(right, field)
     return first !== undefined && second !== undefined && JSON.stringify(first) !== JSON.stringify(second)
@@ -184,11 +190,8 @@ function resolveRelationshipDetails(
   return resolved
 }
 
-function relationshipKey(relationship: Relationship): string {
-  let from = relationship.fromPersonId
-  let to = relationship.toPersonId
-  if (relationship.category === 'partner' && from.localeCompare(to) > 0) [from, to] = [to, from]
-  return `${relationship.category}\0${relationship.type}\0${from}\0${to}`
+function relationshipKey(relationship: Relationship, relationTypes?: readonly RelationType[]): string {
+  return relationshipUniquenessKey(relationship, relationTypes)
 }
 
 function rewiredRelationship(relationship: Relationship, keepPersonId: UUID, removePersonId: UUID): Relationship {
@@ -203,7 +206,7 @@ function createsSelfRelationship(before: Relationship, after: Relationship): boo
 }
 
 export function derivePersonMergeDependencyConstraints(
-  context: Pick<PersonMergeContext, 'relationships' | 'citations' | 'attachmentLinks'>,
+  context: Pick<PersonMergeContext, 'relationships' | 'relationTypes' | 'citations' | 'attachmentLinks'>,
   input: PersonMergeInput,
 ): PersonMergeDependencyConstraints {
   const { keepPersonId, removePersonId, choices } = input
@@ -219,7 +222,8 @@ export function derivePersonMergeDependencyConstraints(
     if (relatedRelationshipIds.has(relationship.id) && !selectedRelationshipIds.has(relationship.id)) continue
     const rewired = rewiredRelationship(relationship, keepPersonId, removePersonId)
     if (createsSelfRelationship(relationship, rewired)) continue
-    if (!retainedByKey.has(relationshipKey(rewired))) retainedByKey.set(relationshipKey(rewired), relationship.id)
+    const key = relationshipKey(rewired, context.relationTypes)
+    if (!retainedByKey.has(key)) retainedByKey.set(key, relationship.id)
   }
 
   const relationshipReplacementIds: Record<UUID, UUID> = {}
@@ -229,7 +233,7 @@ export function derivePersonMergeDependencyConstraints(
     const rewired = rewiredRelationship(relationship, keepPersonId, removePersonId)
     const equivalentId = createsSelfRelationship(relationship, rewired)
       ? undefined
-      : retainedByKey.get(relationshipKey(rewired))
+      : retainedByKey.get(relationshipKey(rewired, context.relationTypes))
     if (equivalentId) relationshipReplacementIds[relationship.id] = equivalentId
     else discardedUniqueRelationshipIds.add(relationship.id)
   }
@@ -262,6 +266,7 @@ function rewireRelationships(
   removePersonId: UUID,
   conflictChoices: RelationshipConflictChoice[] | undefined,
   requireExplicitChoices = true,
+  relationTypes?: readonly RelationType[],
 ): {
   items: Relationship[]
   rewired: number
@@ -287,7 +292,7 @@ function rewireRelationships(
     const changed = next.fromPersonId !== original.fromPersonId || next.toPersonId !== original.toPersonId
     if (changed) rewired += 1
     if (changed) affectedIds.add(original.id)
-    const key = relationshipKey(next)
+    const key = relationshipKey(next, relationTypes)
     const existingIndex = byKey.get(key)
     if (existingIndex !== undefined && (changed || changedByIndex.get(existingIndex))) {
       const existing = output[existingIndex]!
@@ -317,6 +322,7 @@ export function collectRelationshipMergeConflicts(
   keepPersonId: UUID,
   removePersonId: UUID,
   choices: RelationshipConflictChoice[] = [],
+  relationTypes?: readonly RelationType[],
 ): RelationshipMergeConflict[] {
   return rewireRelationships(
     relationships,
@@ -324,6 +330,7 @@ export function collectRelationshipMergeConflicts(
     removePersonId,
     choices,
     false,
+    relationTypes,
   ).conflicts
 }
 
@@ -443,6 +450,8 @@ export function createPersonMergePreview(
     keep.id,
     remove.id,
     choices.relationshipConflictChoices,
+    true,
+    context.relationTypes,
   )
   for (const id of discardedRelationshipIds) {
     const replacementId = dependencyConstraints.relationshipReplacementIds[id]

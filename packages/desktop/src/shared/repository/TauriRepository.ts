@@ -1,7 +1,17 @@
 import { t } from '../i18n'
 import { isTauri } from '@tauri-apps/api/core'
 import type { PublicationRequest, PublicationStatus } from '../domain/publication'
-import type { BranchloomRepository, DuplicateCandidate, PersonMergeInput, PersonMergeResult, Snapshot } from '../domain/types'
+import type {
+  BranchloomRepository,
+  DuplicateCandidate,
+  PersonMergeInput,
+  PersonMergeResult,
+  RelationType,
+  RelationTypePresetImportResult,
+  RelationTypeUsage,
+  Relationship,
+  Snapshot,
+} from '../domain/types'
 import { BrowserPrototypeRepository } from './BrowserPrototypeRepository'
 import {
   PROTOTYPE_STORAGE_KEY,
@@ -28,6 +38,11 @@ export interface NativeStateGateway {
   save(state: NormalizedStatePayload, expectedRevision: number): Promise<number>
   createManualSnapshot?(projectId: string, note: string): Promise<NativeManualSnapshotResult>
   listDuplicateCandidates?(projectId: string): Promise<DuplicateCandidate[]>
+  listRelationTypes?(projectId: string): Promise<RelationType[]>
+  saveRelationType?(relationType: RelationType, expectedRevision?: number): Promise<RelationType>
+  deleteRelationType?(projectId: string, relationTypeId: string): Promise<void>
+  getRelationTypeUsage?(projectId: string, relationTypeId: string): Promise<RelationTypeUsage>
+  importRelationTypePreset?(projectId: string, presetKey: string): Promise<RelationTypePresetImportResult>
   applyMutation?(
     method: string,
     args: unknown[],
@@ -81,6 +96,49 @@ export async function exportProjectArchive(projectId: string, path: string): Pro
   })
 }
 
+export interface OpenArchiveRequest {
+  path: string
+  displayName: string
+  staged: boolean
+}
+
+export interface ExistingProjectSummary {
+  id: string
+  name: string
+  updatedAt: string
+}
+
+export interface ProjectArchivePreview {
+  projectId: string
+  projectName: string
+  formatVersion: string
+  people: number
+  relationships: number
+  relationTypes: number
+  events: number
+  attachments: number
+  existingProject?: ExistingProjectSummary | null
+}
+
+export async function takePendingOpenArchives(): Promise<OpenArchiveRequest[]> {
+  if (!isTauri()) return []
+  const { invoke } = await import('@tauri-apps/api/core')
+  return invoke<OpenArchiveRequest[]>('take_pending_open_archives')
+}
+
+export async function dismissOpenArchive(path: string): Promise<void> {
+  if (!isTauri()) return
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('dismiss_open_archive', { input: { path } })
+}
+
+export async function previewProjectArchive(path: string): Promise<ProjectArchivePreview> {
+  const { invoke } = await import('@tauri-apps/api/core')
+  return invoke<ProjectArchivePreview>('preview_project_archive', {
+    input: { path },
+  })
+}
+
 export async function importProjectArchive(path: string, overwrite = false): Promise<string> {
   const { invoke } = await import('@tauri-apps/api/core')
   const result = await invoke<{ projectId: string }>('import_project_archive', {
@@ -89,11 +147,89 @@ export async function importProjectArchive(path: string, overwrite = false): Pro
   return result.projectId
 }
 
+export async function importProjectArchiveAsCopy(path: string, newName?: string): Promise<string> {
+  const { invoke } = await import('@tauri-apps/api/core')
+  const result = await invoke<{ projectId: string }>('import_project_archive_as_copy', {
+    input: newName && newName.trim() ? { path, newName: newName.trim() } : { path },
+  })
+  return result.projectId
+}
+
+export async function listenOpenArchiveRequests(
+  onRequests: (requests: OpenArchiveRequest[]) => void,
+): Promise<() => void> {
+  if (!isTauri()) return () => {}
+  const { listen } = await import('@tauri-apps/api/event')
+  const unlistenTauri = await listen<{ requests?: OpenArchiveRequest[] }>(
+    'blp-open-requested',
+    (event) => {
+      const requests = event.payload?.requests ?? []
+      if (requests.length > 0) onRequests(requests)
+    },
+  )
+  const onAndroidHint = () => {
+    void takePendingOpenArchives().then((requests) => {
+      if (requests.length > 0) onRequests(requests)
+    })
+  }
+  window.addEventListener('branchloom:open-archive-hint', onAndroidHint)
+  return () => {
+    unlistenTauri()
+    window.removeEventListener('branchloom:open-archive-hint', onAndroidHint)
+  }
+}
+
 export interface GedcomExchangeSummary {
   people: number
   relationships: number
   places: number
   warnings: string[]
+  skippedCustomRelationships?: number
+  skippedAssociationRelationships?: number
+  skippedRelationTypes?: number
+  skippedRelationshipReason?: string
+}
+
+export interface GedcomExportPreview {
+  people: number
+  relationships: number
+  places: number
+  skippedCustomRelationships: number
+  skippedAssociationRelationships: number
+  skippedRelationTypes?: number
+  skippedRelationshipReason?: string
+  warnings: string[]
+}
+
+export function summarizeGedcomRelationshipLoss(
+  relationships: readonly Relationship[],
+  relationTypes: readonly RelationType[] = [],
+): {
+  skippedCustomRelationships: number
+  skippedAssociationRelationships: number
+  skippedRelationTypes: number
+  skippedRelationshipReason?: string
+} {
+  let skippedCustomRelationships = 0
+  let skippedAssociationRelationships = 0
+  for (const rel of relationships) {
+    if (rel.category === 'association') {
+      skippedAssociationRelationships += 1
+      skippedCustomRelationships += 1
+    } else if (rel.type === 'custom') {
+      skippedCustomRelationships += 1
+    }
+  }
+  const skippedRelationTypes = relationTypes.length
+  const skippedRelationshipReason = skippedCustomRelationships > 0 || skippedRelationTypes > 0
+    ? t('GEDCOM 仅支持标准亲属与伴侣关系；自定义关系词表与非亲属关联关系不会写入 GEDCOM，请使用 .blp 进行完整备份。')
+    : undefined
+  return {
+    skippedCustomRelationships,
+    skippedAssociationRelationships,
+    skippedRelationTypes,
+    skippedRelationshipReason,
+  }
 }
 
 export interface GedcomImportResult extends GedcomExchangeSummary {
@@ -208,6 +344,9 @@ const mutatingMethods = new Set<keyof BranchloomRepository>([
   'deleteCareer',
   'savePersonTitle',
   'deletePersonTitle',
+  'saveRelationType',
+  'deleteRelationType',
+  'importRelationTypePreset',
   'saveRelationship',
   'deleteRelationship',
   'savePersonWithRelationship',
@@ -413,12 +552,23 @@ async function webBridgeRequest<T>(path: string, init?: RequestInit): Promise<T>
       { cause: error },
     )
   }
-  const body = await response.json().catch(() => null) as { error?: string } | T | null
+  const body = await response.json().catch(() => null) as { error?: string; code?: string } | T | null
   if (!response.ok) {
-    const message = body && typeof body === 'object' && 'error' in body && body.error
+    const rawMessage = body && typeof body === 'object' && 'error' in body && body.error
       ? body.error
       : t('本地数据服务请求失败（{0}）', [response.status])
-    throw new RepositoryError('storage', message)
+    const detailCode = body && typeof body === 'object' && 'code' in body && typeof body.code === 'string'
+      ? body.code
+      : undefined
+    const errorCode = response.status === 404
+      ? 'not-found'
+      : response.status === 400
+        ? 'validation'
+        : response.status === 409
+          ? 'conflict'
+          : 'storage'
+    const message = detailCode && !rawMessage.includes(detailCode) ? `${detailCode}: ${rawMessage}` : rawMessage
+    throw new RepositoryError(errorCode, message, { detailCode })
   }
   return body as T
 }
@@ -484,6 +634,38 @@ export async function createTauriRepository(
       }
       if (property === 'listDuplicateCandidates' && gateway.listDuplicateCandidates) {
         return gateway.listDuplicateCandidates.bind(gateway)
+      }
+      if (property === 'listRelationTypes' && gateway.listRelationTypes) {
+        return gateway.listRelationTypes.bind(gateway)
+      }
+      if (property === 'getRelationTypeUsage' && gateway.getRelationTypeUsage) {
+        return gateway.getRelationTypeUsage.bind(gateway)
+      }
+      if (property === 'saveRelationType' && gateway.saveRelationType) {
+        const saveRelationType = gateway.saveRelationType.bind(gateway)
+        return async (relationType: RelationType, expectedRevision?: number): Promise<RelationType> => {
+          const saved = await saveRelationType(relationType, expectedRevision)
+          installSnapshot(await gateway.load(), true)
+          notifyProjectDataChanged()
+          return saved
+        }
+      }
+      if (property === 'deleteRelationType' && gateway.deleteRelationType) {
+        const deleteRelationType = gateway.deleteRelationType.bind(gateway)
+        return async (projectId: string, relationTypeId: string): Promise<void> => {
+          await deleteRelationType(projectId, relationTypeId)
+          installSnapshot(await gateway.load(), true)
+          notifyProjectDataChanged()
+        }
+      }
+      if (property === 'importRelationTypePreset' && gateway.importRelationTypePreset) {
+        const importRelationTypePreset = gateway.importRelationTypePreset.bind(gateway)
+        return async (projectId: string, presetKey: string): Promise<RelationTypePresetImportResult> => {
+          const result = await importRelationTypePreset(projectId, presetKey)
+          installSnapshot(await gateway.load(), true)
+          notifyProjectDataChanged()
+          return result
+        }
       }
       if (property === 'mergePeople' && gateway.applyMutation) {
         const applyMutation = gateway.applyMutation.bind(gateway)
@@ -580,6 +762,36 @@ export const tauriStateGateway: NativeStateGateway = {
       input: { projectId },
     })
   },
+  async listRelationTypes(projectId) {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke<RelationType[]>('list_relation_types', {
+      input: { projectId },
+    })
+  },
+  async saveRelationType(relationType, expectedRevision) {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke<RelationType>('save_relation_type', {
+      input: expectedRevision === undefined ? { relationType } : { relationType, expectedRevision },
+    })
+  },
+  async deleteRelationType(projectId, relationTypeId) {
+    const { invoke } = await import('@tauri-apps/api/core')
+    await invoke<null>('delete_relation_type', {
+      input: { projectId, relationTypeId },
+    })
+  },
+  async getRelationTypeUsage(projectId, relationTypeId) {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke<RelationTypeUsage>('get_relation_type_usage', {
+      input: { projectId, relationTypeId },
+    })
+  },
+  async importRelationTypePreset(projectId, presetKey) {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke<RelationTypePresetImportResult>('import_relation_type_preset', {
+      input: { projectId, presetKey },
+    })
+  },
   async applyMutation(method, args, expectedRevision) {
     const { invoke } = await import('@tauri-apps/api/core')
     return invoke<NativeMutationResult>('apply_desktop_mutation', {
@@ -615,6 +827,48 @@ export const webStateGateway: NativeStateGateway = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ projectId }),
+    },
+  ),
+  listRelationTypes: (projectId) => webBridgeRequest<RelationType[]>(
+    '/relation-types/list',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId }),
+    },
+  ),
+  saveRelationType: (relationType, expectedRevision) => webBridgeRequest<RelationType>(
+    '/relation-types/save',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(expectedRevision === undefined ? { relationType } : { relationType, expectedRevision }),
+    },
+  ),
+  deleteRelationType: async (projectId, relationTypeId) => {
+    await webBridgeRequest<null>(
+      '/relation-types/delete',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectId, relationTypeId }),
+      },
+    )
+  },
+  getRelationTypeUsage: (projectId, relationTypeId) => webBridgeRequest<RelationTypeUsage>(
+    '/relation-types/usage',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId, relationTypeId }),
+    },
+  ),
+  importRelationTypePreset: (projectId, presetKey) => webBridgeRequest<RelationTypePresetImportResult>(
+    '/relation-types/import-preset',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectId, presetKey }),
     },
   ),
   applyMutation: (method, args, expectedRevision) => webBridgeRequest<NativeMutationResult>(

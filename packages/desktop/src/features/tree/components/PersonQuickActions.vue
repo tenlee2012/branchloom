@@ -95,7 +95,8 @@ const positionStyle = computed(() => {
   padding: .7rem;
   border: 1px solid color-mix(in srgb, var(--color-primary) 38%, var(--color-border));
   border-radius: var(--radius-md);
-  background: rgb(255 253 248 / 97%);
+  background: color-mix(in srgb, var(--color-card) 96%, transparent);
+  backdrop-filter: blur(8px);
   box-shadow: var(--shadow-md);
   color: var(--color-text);
 }
@@ -132,12 +133,12 @@ const positionStyle = computed(() => {
 .person-quick-actions__header button:hover { background: var(--color-muted-surface); color: var(--color-text); }
 
 .person-quick-actions__grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .45rem; }
-.person-quick-actions__grid button { display: flex; min-width: 0; min-height: 2.85rem; align-items: center; gap: .45rem; padding: .55rem .65rem; border: 1px dashed color-mix(in srgb, var(--color-primary) 52%, var(--color-border)); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--color-primary) 5%, var(--color-surface)); color: var(--color-primary-strong); cursor: pointer; font: inherit; font-size: .78rem; font-weight: 700; text-align: left; transition: background-color 150ms ease, border-color 150ms ease, transform 150ms ease; }
-.person-quick-actions__grid button:hover { border-style: solid; border-color: var(--color-primary); background: color-mix(in srgb, var(--color-primary) 11%, var(--color-surface)); transform: translateY(-1px); }
+.person-quick-actions__grid button { display: flex; min-width: 0; min-height: 2.85rem; align-items: center; gap: .45rem; padding: .55rem .65rem; border: 1px dashed color-mix(in srgb, var(--color-primary) 52%, var(--color-border)); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--color-primary) 8%, var(--color-surface)); color: color-mix(in srgb, var(--color-primary) 80%, var(--color-text)); cursor: pointer; font: inherit; font-size: .78rem; font-weight: 700; text-align: left; transition: background-color 150ms ease, border-color 150ms ease, transform 150ms ease; }
+.person-quick-actions__grid button:hover { border-style: solid; border-color: var(--color-primary); background: color-mix(in srgb, var(--color-primary) 15%, var(--color-surface)); transform: translateY(-1px); }
 .person-quick-actions__grid button:focus-visible, .person-quick-actions__header button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 .person-quick-actions__grid button svg { flex: 0 0 auto; }
-.person-quick-actions__partner { border-color: color-mix(in srgb, var(--color-accent) 58%, var(--color-border)) !important; background: color-mix(in srgb, var(--color-accent) 6%, var(--color-surface)) !important; color: color-mix(in srgb, var(--color-accent) 82%, var(--color-text)) !important; }
-.person-quick-actions__partner:hover { border-color: var(--color-accent) !important; background: color-mix(in srgb, var(--color-accent) 12%, var(--color-surface)) !important; }
+.person-quick-actions__partner { border-color: color-mix(in srgb, var(--color-accent) 58%, var(--color-border)) !important; background: color-mix(in srgb, var(--color-accent) 9%, var(--color-surface)) !important; color: color-mix(in srgb, var(--color-accent) 82%, var(--color-text)) !important; }
+.person-quick-actions__partner:hover { border-color: var(--color-accent) !important; background: color-mix(in srgb, var(--color-accent) 16%, var(--color-surface)) !important; }
 .person-quick-actions__more { border-style: solid !important; border-color: var(--color-border) !important; background: var(--color-surface) !important; color: var(--color-muted) !important; }
 
 @media (prefers-reduced-motion: reduce) {

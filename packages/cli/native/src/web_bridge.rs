@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use branchloom_core::application::ApplicationService;
 use branchloom_core::core::error::CoreError;
+use branchloom_core::core::relation_type::RelationType;
 use branchloom_core::data_location::database_path;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -73,14 +74,35 @@ fn handle_connection(
     match response {
         Ok(body) => write_response(stream, 200, &body).map_err(|error| error.to_string()),
         Err(error) => {
-            let status = match error {
-                CoreError::RevisionConflict { .. } | CoreError::Conflict(_) => 409,
-                CoreError::Validation(_) | CoreError::Json(_) => 400,
-                CoreError::NotFound { .. } => 404,
-                _ => 500,
+            let (status, payload) = match &error {
+                CoreError::RelationTypeInUse {
+                    id,
+                    relationships,
+                    publication_plans,
+                    relationship_ids,
+                } => (
+                    409,
+                    json!({
+                        "error": error.to_string(),
+                        "code": "RELATION_TYPE_IN_USE",
+                        "details": {
+                            "id": id,
+                            "relationships": relationships,
+                            "publicationPlans": publication_plans,
+                            "relationshipIds": relationship_ids,
+                        },
+                    }),
+                ),
+                CoreError::RevisionConflict { .. } | CoreError::Conflict(_) => {
+                    (409, json!({ "error": error.to_string() }))
+                }
+                CoreError::Validation(_) | CoreError::Json(_) => {
+                    (400, json!({ "error": error.to_string() }))
+                }
+                CoreError::NotFound { .. } => (404, json!({ "error": error.to_string() })),
+                _ => (500, json!({ "error": error.to_string() })),
             };
-            write_response(stream, status, &json!({ "error": error.to_string() }))
-                .map_err(|write_error| write_error.to_string())
+            write_response(stream, status, &payload).map_err(|write_error| write_error.to_string())
         }
     }
 }
@@ -163,6 +185,45 @@ fn route(
             service.list_duplicate_candidates(required_string(body, "projectId")?)?,
         )
         .map_err(CoreError::from),
+        ("POST", "/relation-types/list") => {
+            serde_json::to_value(service.list_relation_types(required_string(body, "projectId")?)?)
+                .map_err(CoreError::from)
+        }
+        ("POST", "/relation-types/save") => {
+            let relation_type_value = body
+                .get("relationType")
+                .ok_or_else(|| CoreError::Validation("relationType is required".to_owned()))?;
+            let relation_type: RelationType = serde_json::from_value(relation_type_value.clone())?;
+            let expected_revision = match body.get("expectedRevision") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(value.as_i64().ok_or_else(|| {
+                    CoreError::Validation("expectedRevision must be an integer".to_owned())
+                })?),
+            };
+            serde_json::to_value(service.save_relation_type(relation_type, expected_revision)?)
+                .map_err(CoreError::from)
+        }
+        ("POST", "/relation-types/delete") => {
+            service.delete_relation_type(
+                required_string(body, "projectId")?,
+                required_string(body, "relationTypeId")?,
+            )?;
+            Ok(Value::Null)
+        }
+        ("POST", "/relation-types/usage") => {
+            serde_json::to_value(service.get_relation_type_usage(
+                required_string(body, "projectId")?,
+                required_string(body, "relationTypeId")?,
+            )?)
+            .map_err(CoreError::from)
+        }
+        ("POST", "/relation-types/import-preset") => {
+            serde_json::to_value(service.import_relation_type_preset(
+                required_string(body, "projectId")?,
+                required_string(body, "presetKey")?,
+            )?)
+            .map_err(CoreError::from)
+        }
         ("GET", "/state") => {
             let snapshot = service.load_state_snapshot()?;
             Ok(json!({
@@ -367,5 +428,132 @@ mod tests {
             route("GET", "/unknown", &Value::Null, &mut service),
             Err(CoreError::NotFound { .. })
         ));
+    }
+
+    #[test]
+    fn relation_type_routes_support_crud_usage_and_preset_import() {
+        use branchloom_core::core::project::NewProject;
+
+        let directory = tempdir().expect("create data directory");
+        let mut service = ApplicationService::open(directory.path().join("branchloom.sqlite3"))
+            .expect("open application service");
+        service
+            .create_project_with_id(
+                "project-rt".to_owned(),
+                NewProject {
+                    name: "Relation Types".to_owned(),
+                    description: String::new(),
+                },
+            )
+            .expect("create project");
+
+        let saved = route(
+            "POST",
+            "/relation-types/save",
+            &json!({
+                "relationType": {
+                    "id": "",
+                    "projectId": "project-rt",
+                    "topology": "association",
+                    "name": "师徒",
+                    "direction": "directed",
+                    "fromRole": "师父",
+                    "toRole": "徒弟",
+                    "lineStyle": "dash_dot",
+                    "colorToken": "amber",
+                    "description": "传道授业",
+                    "sortOrder": 10
+                }
+            }),
+            &mut service,
+        )
+        .expect("save relation type");
+        let saved_id = saved["id"].as_str().expect("saved id").to_owned();
+        assert_eq!(saved["name"], "师徒");
+
+        let listed = route(
+            "POST",
+            "/relation-types/list",
+            &json!({ "projectId": "project-rt" }),
+            &mut service,
+        )
+        .expect("list relation types");
+        assert_eq!(listed.as_array().expect("list").len(), 1);
+
+        let usage = route(
+            "POST",
+            "/relation-types/usage",
+            &json!({ "projectId": "project-rt", "relationTypeId": saved_id }),
+            &mut service,
+        )
+        .expect("get usage");
+        assert_eq!(usage, json!({ "relationships": 0, "publicationPlans": 0 }));
+
+        let imported = route(
+            "POST",
+            "/relation-types/import-preset",
+            &json!({ "projectId": "project-rt", "presetKey": "myth-literature" }),
+            &mut service,
+        )
+        .expect("import preset");
+        assert_eq!(imported["skippedNames"], json!(["师徒"]));
+        assert!(imported["created"].as_array().expect("created").len() >= 4);
+
+        let deleted = route(
+            "POST",
+            "/relation-types/delete",
+            &json!({ "projectId": "project-rt", "relationTypeId": saved_id }),
+            &mut service,
+        )
+        .expect("delete unused relation type");
+        assert!(deleted.is_null());
+    }
+
+    #[test]
+    fn mutation_route_updates_and_validates_project_display_style() {
+        let directory = tempdir().expect("create data directory");
+        let mut service = ApplicationService::open(directory.path().join("branchloom.sqlite3"))
+            .expect("open application service");
+        let created = route(
+            "POST",
+            "/mutation/apply",
+            &json!({
+                "method": "createProject",
+                "args": [{ "name": "Styled Project", "description": "" }],
+                "expectedRevision": 0,
+            }),
+            &mut service,
+        )
+        .expect("create project");
+        let project_id = created["result"]["id"].as_str().expect("project id");
+
+        let invalid = route(
+            "POST",
+            "/mutation/apply",
+            &json!({
+                "method": "updateProject",
+                "args": [project_id, { "displayStyle": { "theme": "invalid" } }],
+                "expectedRevision": 1,
+            }),
+            &mut service,
+        );
+        assert!(matches!(invalid, Err(CoreError::Validation(_))));
+
+        let updated = route(
+            "POST",
+            "/mutation/apply",
+            &json!({
+                "method": "updateProject",
+                "args": [project_id, { "displayStyle": { "theme": "obsidian", "edgeRouting": "bezier" } }],
+                "expectedRevision": 1,
+            }),
+            &mut service,
+        )
+        .expect("update displayStyle");
+        assert_eq!(updated["revision"], 2);
+        assert_eq!(
+            updated["result"]["displayStyle"],
+            json!({ "theme": "obsidian", "edgeRouting": "bezier" })
+        );
     }
 }
