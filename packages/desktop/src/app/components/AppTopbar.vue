@@ -5,16 +5,20 @@ import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 import {
   IconArrowsMaximize,
+  IconDownload,
   IconMenu2,
+  IconPlus,
   IconUserPlus,
 } from '@tabler/icons-vue'
 import BaseButton from '../../design-system/BaseButton.vue'
+import { dispatchRelationTypesTopbarAction } from '../../features/relationships/model/relationTypesActions'
 import DataRefreshButton from './DataRefreshButton.vue'
 import PageBackLink from './PageBackLink.vue'
 
 const route = useRoute()
 defineProps<{ projectName?: string; showMenuButton?: boolean; menuOpen?: boolean }>()
 const isTreeWorkspace = computed(() => route.name === 'project-tree')
+const isRelationTypesWorkspace = computed(() => route.name === 'project-relation-types')
 const emit = defineEmits<{
   fitTree: []
   addPerson: []
@@ -54,6 +58,31 @@ const emit = defineEmits<{
     >
       <LanguageSelect v-if="!showMenuButton" />
       <DataRefreshButton v-if="route.name !== 'project-new' && route.name !== 'project-overview'" :compact-on-mobile="showMenuButton" />
+      <BaseButton
+        v-if="isRelationTypesWorkspace"
+        class="app-topbar__relation-preset"
+        :name="t('导入预设')"
+        :aria-label="t('导入预设')"
+        :title="t('导入预设')"
+        size="sm"
+        variant="secondary"
+        @click="dispatchRelationTypesTopbarAction('import-preset')"
+      >
+        <IconDownload :size="17" aria-hidden="true" />
+        <span class="app-topbar__relation-label">{{ t('导入预设') }}</span>
+      </BaseButton>
+      <BaseButton
+        v-if="isRelationTypesWorkspace"
+        class="app-topbar__relation-create"
+        :name="t('新建关系类型')"
+        :aria-label="t('新建关系类型')"
+        :title="t('新建关系类型')"
+        size="sm"
+        @click="dispatchRelationTypesTopbarAction('create')"
+      >
+        <IconPlus :size="17" aria-hidden="true" />
+        <span class="app-topbar__relation-label">{{ t('新建关系类型') }}</span>
+      </BaseButton>
       <BaseButton v-if="isTreeWorkspace" class="app-topbar__fit-canvas" :name="t('适应画布')" size="sm" variant="secondary" @click="emit('fitTree')">
         <IconArrowsMaximize :size="17" aria-hidden="true" />{{ t('适应画布') }} </BaseButton>
       <BaseButton
@@ -79,8 +108,9 @@ const emit = defineEmits<{
   align-items: center;
   gap: var(--space-4);
   padding: .65rem clamp(1rem, 2.4vw, 1.4rem);
-  border-bottom: 1px solid var(--color-border);
-  background: var(--color-surface);
+  border-bottom: 1px solid var(--color-topbar-border);
+  background: var(--color-topbar-bg);
+  color: var(--color-topbar-text);
   grid-template-columns: minmax(0, 1fr) auto;
 }
 
@@ -93,7 +123,7 @@ const emit = defineEmits<{
 
 .app-topbar__context { display: flex; min-width: 0; align-self: stretch; align-items: center; }
 .app-topbar__drag-surface { flex: 1; }
-.app-topbar__menu { display: grid; width: 2.75rem; height: 2.75rem; place-items: center; border: 1px solid var(--color-border); border-radius: var(--radius-sm); background: var(--color-surface); color: var(--color-primary-strong); cursor: pointer; }
+.app-topbar__menu { display: grid; width: 2.75rem; height: 2.75rem; place-items: center; border: 1px solid var(--color-border); border-radius: var(--radius-sm); background: var(--color-surface); color: var(--color-topbar-text); cursor: pointer; }
 
 .app-topbar__drag-surface {
   min-width: 0;
@@ -119,7 +149,7 @@ const emit = defineEmits<{
 .app-topbar--compact .app-topbar__mobile-project {
   display: block;
   overflow: hidden;
-  color: var(--color-primary-strong);
+  color: var(--color-topbar-text);
   font-family: var(--font-heading);
   font-size: 1rem;
   font-weight: 620;
@@ -150,7 +180,8 @@ const emit = defineEmits<{
   flex: 0 0 2.75rem;
 }
 
-.app-topbar--compact .app-topbar__add-person-label {
+.app-topbar--compact .app-topbar__add-person-label,
+.app-topbar--compact .app-topbar__relation-label {
   display: none;
 }
 

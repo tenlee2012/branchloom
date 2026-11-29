@@ -99,4 +99,50 @@ describe('MobileFamilyExplorer', () => {
       person: expect.objectContaining({ id: 'person-lin-hai' }),
     })
   })
+
+  it('displays project association relationships in a dedicated mobile branch', async () => {
+    const repository = new BrowserPrototypeRepository({ storage: new MemoryStorage() })
+    const mentorType = await repository.saveRelationType({
+      id: 'rt-mobile-mentor',
+      projectId: 'project-demo-family',
+      topology: 'association',
+      name: '师徒',
+      direction: 'directed',
+      fromRole: '师父',
+      toRole: '徒弟',
+      lineStyle: 'dash_dot',
+      colorToken: 'amber',
+      description: '',
+      sortOrder: 10,
+      createdAt: '2026-11-23T00:00:00.000Z',
+      updatedAt: '2026-11-23T00:00:00.000Z',
+    })
+    await repository.saveRelationship({
+      id: 'rel-mobile-mentor',
+      projectId: 'project-demo-family',
+      category: 'association',
+      type: 'custom',
+      relationTypeId: mentorType.id,
+      fromPersonId: 'person-lin-hai',
+      toPersonId: 'person-lin-chen',
+      notes: '',
+      sourceIds: [],
+    })
+    const router = createAppRouter('memory')
+    await router.push('/project/project-demo-family/tree?personId=person-lin-hai')
+    await router.isReady()
+    const wrapper = mount(MobileFamilyExplorer, {
+      global: {
+        plugins: [createPinia(), router],
+        provide: { [branchloomRepositoryKey as symbol]: repository },
+      },
+    })
+    wrappers.push(wrapper)
+    await flushPromises()
+
+    const assocSection = wrapper.get('[data-branch="associations"]')
+    expect(assocSection.text()).toContain('关联关系')
+    expect(assocSection.text()).toContain('徒弟（师徒）')
+    expect(assocSection.text()).toContain('林晨')
+  })
 })

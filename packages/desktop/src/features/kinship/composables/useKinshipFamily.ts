@@ -1,11 +1,12 @@
 import { t } from '../../../shared/i18n'
 import { onScopeDispose, ref, shallowRef, toValue, watch, type MaybeRefOrGetter } from 'vue'
-import type { BranchloomRepository, Person, Relationship } from '../../../shared/domain/types'
+import type { BranchloomRepository, Person, RelationType, Relationship } from '../../../shared/domain/types'
 
 /** Load the project independently of the bounded, visible tree. Publish only complete reads. */
 export function useKinshipFamily(repository: BranchloomRepository, projectId: MaybeRefOrGetter<string>) {
   const people = shallowRef<Person[]>([])
   const relationships = shallowRef<Relationship[]>([])
+  const relationTypes = shallowRef<RelationType[]>([])
   const state = ref<'loading' | 'ready' | 'error'>('loading')
   const error = ref('')
   const loadedCount = ref(0)
@@ -22,11 +23,13 @@ export function useKinshipFamily(repository: BranchloomRepository, projectId: Ma
     incomplete.value = false
     people.value = []
     relationships.value = []
+    relationTypes.value = []
     if (!scope) return
     try {
-      const [first, relations] = await Promise.all([
+      const [first, relations, loadedRelationTypes] = await Promise.all([
         repository.listPeople(scope, { page: 1, pageSize: 250, sort: 'name' }),
         repository.listRelationships(scope),
+        repository.listRelationTypes(scope),
       ])
       if (!active()) return
       const collected = [...first.items]
@@ -46,10 +49,12 @@ export function useKinshipFamily(repository: BranchloomRepository, projectId: Ma
       }
       const scopedPeople = collected.filter((person) => person.projectId === scope && !person.deletedAt)
       const scopedRelations = relations.filter((relation) => relation.projectId === scope)
+      const scopedRelationTypes = loadedRelationTypes.filter((item) => item.projectId === scope)
       const ids = new Set(scopedPeople.map(({ id }) => id))
       incomplete.value = scopedRelations.some(({ fromPersonId, toPersonId }) => !ids.has(fromPersonId) || !ids.has(toPersonId))
       people.value = scopedPeople
       relationships.value = scopedRelations
+      relationTypes.value = scopedRelationTypes
       state.value = 'ready'
     } catch (cause) {
       if (!active()) return
@@ -60,5 +65,5 @@ export function useKinshipFamily(repository: BranchloomRepository, projectId: Ma
 
   watch(() => toValue(projectId), reload, { immediate: true })
   onScopeDispose(() => { latestRequest += 1 })
-  return { people, relationships, state, error, loadedCount, incomplete, reload }
+  return { people, relationships, relationTypes, state, error, loadedCount, incomplete, reload }
 }

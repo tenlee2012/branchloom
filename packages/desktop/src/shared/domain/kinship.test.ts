@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { buildKinshipDescriptions } from './kinship'
+import {
+  buildKinshipDescriptions,
+  describePersonKinshipAndAssociations,
+  extractDirectAssociations,
+  findIndependentKinshipPaths,
+  formatIndependentKinshipSummary,
+} from './kinship'
 import { parseGenealogyDate } from './date'
-import type { Person, Relationship, Sex } from './types'
+import type { Person, RelationType, Relationship, Sex } from './types'
 
 function person(id: string, sex: Sex = 'male', birth = '1980'): Person {
   return { id, projectId: 'test-project', sex, birth: parseGenealogyDate(birth),
@@ -184,5 +190,170 @@ describe('kinship descriptions from recorded family paths', () => {
     const descriptions = buildKinshipDescriptions([source, target, ...parents], parents.flatMap((p) => [parent(p, source), parent(p, target)]), source.id)
     expect(descriptions.get(target.id)?.paths).toHaveLength(8)
     expect(descriptions.get(target.id)?.label).toBe('兄弟 等')
+  })
+
+  it('finds multiple shortest independent kinship paths (e.g. spouse who is also sibling) and separates non-kin associations', () => {
+    const cronus = person('cronus', 'male', '1900')
+    cronus.names[0]!.value = '克洛诺斯'
+    const zeus = person('zeus', 'male', '1930')
+    zeus.names[0]!.value = '宙斯'
+    const hera = person('hera', 'female', '1932')
+    hera.names[0]!.value = '赫拉'
+    const silenus = person('silenus', 'male', '1940')
+    silenus.names[0]!.value = '西勒诺斯'
+    const dionysus = person('dionysus', 'male', '1960')
+    dionysus.names[0]!.value = '狄俄尼索斯'
+    const pentheus = person('pentheus', 'male', '1962')
+    pentheus.names[0]!.value = '彭透斯'
+    const semele = person('semele', 'female', '1935')
+    semele.names[0]!.value = '塞墨勒'
+    const agave = person('agave', 'female', '1936')
+    agave.names[0]!.value = '阿高厄'
+    const cadmus = person('cadmus', 'male', '1905')
+    cadmus.names[0]!.value = '卡德摩斯'
+
+    const mentorType: RelationType = {
+      id: 'rt-mentor',
+      projectId: 'test-project',
+      topology: 'association',
+      name: '师徒',
+      direction: 'directed',
+      fromRole: '师父',
+      toRole: '徒弟',
+      lineStyle: 'dash_dot',
+      colorToken: 'amber',
+      description: '',
+      sortOrder: 10,
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+    }
+    const rivalType: RelationType = {
+      id: 'rt-rival',
+      projectId: 'test-project',
+      topology: 'association',
+      name: '宿敌',
+      direction: 'symmetric',
+      fromRole: '',
+      toRole: '',
+      lineStyle: 'dotted',
+      colorToken: 'red',
+      description: '',
+      sortOrder: 20,
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+    }
+
+    const people = [cronus, zeus, hera, silenus, dionysus, pentheus, semele, agave, cadmus]
+    const relationships: Relationship[] = [
+      parent(cronus, zeus),
+      parent(cronus, hera),
+      {
+        id: 'zeus-hera-married',
+        projectId: 'test-project',
+        fromPersonId: zeus.id,
+        toPersonId: hera.id,
+        category: 'partner',
+        type: 'married',
+        notes: '',
+        sourceIds: [],
+      },
+      parent(cadmus, semele),
+      parent(cadmus, agave),
+      parent(semele, dionysus),
+      parent(agave, pentheus),
+      {
+        id: 'silenus-dionysus-mentor',
+        projectId: 'test-project',
+        fromPersonId: silenus.id,
+        toPersonId: dionysus.id,
+        category: 'association',
+        type: 'custom',
+        relationTypeId: mentorType.id,
+        certainty: 'legendary',
+        tradition: '古希腊狄俄尼索斯神话',
+        notes: '',
+        sourceIds: [],
+      },
+      {
+        id: 'dionysus-pentheus-rival',
+        projectId: 'test-project',
+        fromPersonId: dionysus.id,
+        toPersonId: pentheus.id,
+        category: 'association',
+        type: 'custom',
+        relationTypeId: rivalType.id,
+        certainty: 'legendary',
+        tradition: '欧里庇得斯《酒神的伴侣》',
+        notes: '',
+        sourceIds: [],
+      },
+    ]
+
+    // Association edges must NEVER pollute kinship derivation
+    expect(buildKinshipDescriptions(people, relationships, silenus.id).has(dionysus.id)).toBe(false)
+
+    // Zeus & Hera: spouse AND younger sister
+    const zeusHeraGroups = findIndependentKinshipPaths(people, relationships, zeus.id, hera.id, 'zh-CN')
+    expect(zeusHeraGroups.map((group) => group.label)).toEqual(['老婆', '妹妹'])
+    expect(formatIndependentKinshipSummary(zeusHeraGroups, 'zh-CN')).toBe('老婆；同时也是妹妹')
+
+    const zeusHeraEn = findIndependentKinshipPaths(people, relationships, zeus.id, hera.id, 'en')
+    expect(zeusHeraEn.map((group) => group.label)).toEqual(['wife', 'younger sister'])
+    expect(formatIndependentKinshipSummary(zeusHeraEn, 'en')).toBe('wife; also younger sister')
+
+    // Silenus & Dionysus: no kinship, directed mentor association with bidirectional roles
+    const silenusToDionysus = describePersonKinshipAndAssociations(
+      people,
+      relationships,
+      [mentorType, rivalType],
+      silenus.id,
+      dionysus.id,
+      'zh-CN',
+    )
+    expect(silenusToDionysus.kinshipGroups).toEqual([])
+    expect(silenusToDionysus.associations).toHaveLength(1)
+    expect(silenusToDionysus.associations[0]).toMatchObject({
+      relationTypeName: '师徒',
+      sourceRole: '师父',
+      targetRole: '徒弟',
+      fromSourceLabel: '徒弟（师徒）',
+      fromTargetLabel: '师父（师徒）',
+      sentence: '西勒诺斯（师父） → 狄俄尼索斯（徒弟）',
+      certaintyBadge: '〔传说／异说：古希腊狄俄尼索斯神话〕',
+    })
+
+    // Dionysus & Pentheus: BOTH cousin kinship AND symmetric rival association
+    const dionysusPentheus = describePersonKinshipAndAssociations(
+      people,
+      relationships,
+      [mentorType, rivalType],
+      dionysus.id,
+      pentheus.id,
+      'zh-CN',
+    )
+    expect(dionysusPentheus.kinshipSummary).toBe('表弟')
+    expect(dionysusPentheus.associations).toHaveLength(1)
+    expect(dionysusPentheus.associations[0]).toMatchObject({
+      relationTypeName: '宿敌',
+      fromSourceLabel: '宿敌',
+      fromTargetLabel: '宿敌',
+      sentence: '狄俄尼索斯 ↔ 彭透斯（宿敌）',
+    })
+
+    // Reversed perspective for Silenus <- Dionysus
+    const dionysusAssociations = extractDirectAssociations(
+      people,
+      relationships,
+      [mentorType, rivalType],
+      dionysus.id,
+      silenus.id,
+      'en',
+    )
+    expect(dionysusAssociations[0]).toMatchObject({
+      sourceRole: '徒弟',
+      targetRole: '师父',
+      fromSourceLabel: '师父 (师徒)',
+      fromTargetLabel: '徒弟 (师徒)',
+    })
   })
 })

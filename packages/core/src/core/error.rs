@@ -24,4 +24,13 @@ pub enum CoreError {
     Conflict(String),
     #[error("data revision conflict: expected {expected}, actual {actual}")]
     RevisionConflict { expected: i64, actual: i64 },
+    #[error(
+        "RELATION_TYPE_IN_USE: relation type {id} is referenced by {relationships} active relationship(s)"
+    )]
+    RelationTypeInUse {
+        id: String,
+        relationships: usize,
+        publication_plans: usize,
+        relationship_ids: Vec<String>,
+    },
 }

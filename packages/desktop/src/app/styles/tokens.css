@@ -1,4 +1,5 @@
-:root {
+:root,
+:root[data-app-theme='atelier'] {
   color-scheme: light;
 
   --color-background: #f6f1e8;
@@ -9,6 +10,7 @@
   --color-primary-strong: #244a3d;
   --color-primary-active: #466f5a;
   --color-accent: #b65f3c;
+  --color-accent-text: #fffdf8;
   --color-border: #d9d0c3;
   --color-danger: #a04742;
 
@@ -24,6 +26,25 @@
   --color-danger-surface: #f5e4e1;
   --color-focus: #3f6d54;
   --color-overlay: rgb(44 45 42 / 46%);
+
+  --color-sidebar-bg: #244a3d;
+  --color-sidebar-border: rgb(20 56 43 / 44%);
+  --color-sidebar-text: #fffdf6;
+  --color-sidebar-text-soft: rgb(255 253 246 / 86%);
+  --color-sidebar-muted: rgb(255 253 246 / 74%);
+  --color-sidebar-divider: rgb(255 253 246 / 26%);
+  --color-sidebar-hover: rgb(255 253 246 / 10%);
+  --color-sidebar-active: #466f5a;
+  --color-sidebar-active-border: rgb(255 253 246 / 10%);
+  --color-sidebar-active-text: #ffffff;
+  --color-sidebar-seal-border: rgb(255 253 246 / 72%);
+
+  --color-topbar-bg: #fffdf8;
+  --color-topbar-border: #d9d0c3;
+  --color-topbar-text: #244a3d;
+
+  --color-canvas-bg: #f7f3ec;
+  --color-grid-line: rgb(80 107 87 / 3%);
 
   --font-heading: 'Iowan Old Style', 'Noto Serif CJK SC', 'Songti SC', STSong,
     'Times New Roman', serif;
@@ -52,4 +73,110 @@
   --breakpoint-sm: 40rem;
   --breakpoint-md: 64rem;
   --breakpoint-lg: 80rem;
+}
+
+:root[data-app-theme='studio'] {
+  color-scheme: light;
+
+  --color-background: #f7f9fb;
+  --color-surface: #ffffff;
+  --color-card: #ffffff;
+  --color-text: #0f172a;
+  --color-primary: #059669;
+  --color-primary-strong: #064e3b;
+  --color-primary-active: #047857;
+  --color-accent: #0284c7;
+  --color-accent-text: #ffffff;
+  --color-border: #cbd5e1;
+  --color-danger: #dc2626;
+
+  --color-muted: #475569;
+  --color-muted-surface: #f1f5f9;
+  --color-paper-tint: #f1f5f9;
+  --color-success: #059669;
+  --color-success-surface: #ecfdf5;
+  --color-warning: #d97706;
+  --color-warning-surface: #fffbeb;
+  --color-info: #0284c7;
+  --color-info-surface: #f0f9ff;
+  --color-danger-surface: #fef2f2;
+  --color-focus: #059669;
+  --color-overlay: rgb(15 23 42 / 42%);
+
+  --color-sidebar-bg: #111c2d;
+  --color-sidebar-border: #1e293b;
+  --color-sidebar-text: #f8fafc;
+  --color-sidebar-text-soft: rgb(226 232 240 / 88%);
+  --color-sidebar-muted: rgb(226 232 240 / 70%);
+  --color-sidebar-divider: rgb(226 232 240 / 18%);
+  --color-sidebar-hover: rgb(255 255 255 / 8%);
+  --color-sidebar-active: #059669;
+  --color-sidebar-active-border: rgb(255 255 255 / 16%);
+  --color-sidebar-active-text: #ffffff;
+  --color-sidebar-seal-border: rgb(248 250 252 / 65%);
+
+  --color-topbar-bg: #ffffff;
+  --color-topbar-border: #e2e8f0;
+  --color-topbar-text: #0f172a;
+
+  --color-canvas-bg: #f7f9fb;
+  --color-grid-line: rgb(15 23 42 / 3%);
+
+  --shadow-sm: 0 1px 2px rgb(15 23 42 / 6%);
+  --shadow-md: 0 8px 24px rgb(15 23 42 / 10%);
+  --shadow-lg: 0 18px 48px rgb(15 23 42 / 16%);
+  --focus-ring: 0 0 0 3px rgb(5 150 105 / 24%);
+}
+
+:root[data-app-theme='obsidian'] {
+  color-scheme: dark;
+
+  --color-background: #0f1418;
+  --color-surface: #151d23;
+  --color-card: #182128;
+  --color-text: #f0f4f2;
+  --color-primary: #4fd1a5;
+  --color-primary-strong: #7be3bf;
+  --color-primary-active: #27584c;
+  --color-accent: #e69f5c;
+  --color-accent-text: #0f1418;
+  --color-border: #2d3c46;
+  --color-danger: #f07178;
+
+  --color-muted: #9eb0a8;
+  --color-muted-surface: #202c35;
+  --color-paper-tint: #1b252d;
+  --color-success: #4fd1a5;
+  --color-success-surface: #152d26;
+  --color-warning: #f5b05c;
+  --color-warning-surface: #2f2314;
+  --color-info: #67b8f7;
+  --color-info-surface: #172738;
+  --color-danger-surface: #331c21;
+  --color-focus: #4fd1a5;
+  --color-overlay: rgb(5 9 12 / 72%);
+
+  --color-sidebar-bg: #11181e;
+  --color-sidebar-border: #24313a;
+  --color-sidebar-text: #f0f4f2;
+  --color-sidebar-text-soft: rgb(240 244 242 / 84%);
+  --color-sidebar-muted: #8fa39b;
+  --color-sidebar-divider: rgb(240 244 242 / 14%);
+  --color-sidebar-hover: rgb(79 209 165 / 12%);
+  --color-sidebar-active: rgb(79 209 165 / 18%);
+  --color-sidebar-active-border: rgb(79 209 165 / 38%);
+  --color-sidebar-active-text: #7be3bf;
+  --color-sidebar-seal-border: rgb(79 209 165 / 45%);
+
+  --color-topbar-bg: #131b21;
+  --color-topbar-border: #26343d;
+  --color-topbar-text: #f0f4f2;
+
+  --color-canvas-bg: #0f1418;
+  --color-grid-line: rgb(148 179 170 / 5%);
+
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 35%);
+  --shadow-md: 0 10px 28px rgb(0 0 0 / 48%);
+  --shadow-lg: 0 20px 52px rgb(0 0 0 / 62%);
+  --focus-ring: 0 0 0 3px rgb(79 209 165 / 32%);
 }

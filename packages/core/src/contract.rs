@@ -4,6 +4,12 @@ use serde_json::{json, Map, Value};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::core::error::{CoreError, CoreResult};
+use crate::core::relation_type::{
+    normalize_and_validate_relation_type, relation_type_preset_keys, RelationType,
+    RelationshipCertainty, MAX_RELATIONSHIP_TRADITION_CHARS, MAX_RELATION_TYPE_DESCRIPTION_CHARS,
+    MAX_RELATION_TYPE_NAME_CHARS, MAX_RELATION_TYPE_ROLE_CHARS, MAX_RELATION_TYPE_SORT_ORDER,
+    MIN_RELATION_TYPE_SORT_ORDER,
+};
 use crate::storage::Resource;
 
 pub const PUBLIC_CONTRACT_VERSION: u64 = 3;
@@ -12,6 +18,7 @@ pub const CAPABILITIES: &[&str] = &[
     "describe.write-schema",
     "event.write-schema",
     "relationship.write-schema",
+    "relation-type.write-schema",
     "source.write-schema",
     "citation.write-schema",
     "input.project-scope-with-json-file",
@@ -68,10 +75,25 @@ const NAME_TYPES: &[&str] = &[
 const SEX_VALUES: &[&str] = &["female", "male", "nonbinary", "unknown"];
 const STATUS_VALUES: &[&str] = &["living", "deceased", "unknown"];
 const DATE_PRECISIONS: &[&str] = &["exact", "about", "before", "after", "range", "unknown"];
-const RELATIONSHIP_CATEGORIES: &[&str] = &["parent", "partner"];
-const PARENT_RELATIONSHIP_TYPES: &[&str] = &["biological", "adoptive", "step", "guardian"];
-const PARTNER_RELATIONSHIP_TYPES: &[&str] =
-    &["engaged", "married", "partner", "separated", "divorced"];
+const RELATIONSHIP_CATEGORIES: &[&str] = &["parent", "partner", "association"];
+const PARENT_RELATIONSHIP_TYPES: &[&str] =
+    &["biological", "adoptive", "step", "guardian", "custom"];
+const PARTNER_RELATIONSHIP_TYPES: &[&str] = &[
+    "engaged",
+    "married",
+    "partner",
+    "separated",
+    "divorced",
+    "custom",
+];
+const ASSOCIATION_RELATIONSHIP_TYPES: &[&str] = &["custom"];
+const RELATIONSHIP_CERTAINTY_VALUES: &[&str] = &["confirmed", "disputed", "legendary"];
+const RELATION_TYPE_TOPOLOGIES: &[&str] = &["parent", "partner", "association"];
+const RELATION_TYPE_DIRECTIONS: &[&str] = &["directed", "symmetric"];
+const RELATION_TYPE_LINE_STYLES: &[&str] =
+    &["solid", "long_dashed", "short_dashed", "dotted", "dash_dot"];
+const RELATION_TYPE_COLOR_TOKENS: &[&str] =
+    &["neutral", "blue", "green", "amber", "red", "purple", "teal"];
 const SOURCE_TYPES: &[&str] = &["book", "archive", "web", "interview", "other"];
 const CITATION_TARGET_TYPES: &[&str] = &["person", "relationship", "event", "career"];
 
@@ -170,17 +192,65 @@ pub fn describe_resource(resource: Resource) -> Value {
             "schemaStatus": "published",
         });
     }
+    if resource == Resource::RelationType {
+        let properties = json!({
+            "topology": { "enum": RELATION_TYPE_TOPOLOGIES },
+            "name": { "type": "string", "minLength": 1, "maxLength": MAX_RELATION_TYPE_NAME_CHARS },
+            "direction": { "enum": RELATION_TYPE_DIRECTIONS },
+            "fromRole": { "type": "string", "maxLength": MAX_RELATION_TYPE_ROLE_CHARS, "default": "" },
+            "toRole": { "type": "string", "maxLength": MAX_RELATION_TYPE_ROLE_CHARS, "default": "" },
+            "lineStyle": { "enum": RELATION_TYPE_LINE_STYLES },
+            "colorToken": { "enum": RELATION_TYPE_COLOR_TOKENS },
+            "description": { "type": "string", "maxLength": MAX_RELATION_TYPE_DESCRIPTION_CHARS, "default": "" },
+            "sortOrder": { "type": "integer", "minimum": MIN_RELATION_TYPE_SORT_ORDER, "maximum": MAX_RELATION_TYPE_SORT_ORDER, "default": 0 }
+        });
+        return json!({
+            "resource": name,
+            "actions": ["describe", "list", "get", "create", "update", "delete", "usage", "import-preset"],
+            "scope": { "project": { "required": true, "option": "--project", "allowedWithInput": true } },
+            "systemFields": SYSTEM_FIELDS,
+            "readableFields": [
+                "id", "projectId", "topology", "name", "direction",
+                "fromRole", "toRole", "lineStyle", "colorToken",
+                "description", "sortOrder", "createdAt", "updatedAt"
+            ],
+            "filterFields": ["topology", "direction"],
+            "presets": relation_type_preset_keys(),
+            "includes": [],
+            "writeSchemas": {
+                "create": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["topology", "name", "direction", "lineStyle", "colorToken"],
+                    "properties": properties
+                },
+                "update": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "minProperties": 1,
+                    "properties": properties
+                }
+            },
+            "schemaStatus": "published",
+        });
+    }
     if resource == Resource::Relationship {
-        let relationship_types = PARENT_RELATIONSHIP_TYPES
+        let mut relationship_types = PARENT_RELATIONSHIP_TYPES
             .iter()
             .chain(PARTNER_RELATIONSHIP_TYPES.iter())
+            .chain(ASSOCIATION_RELATIONSHIP_TYPES.iter())
             .copied()
             .collect::<Vec<_>>();
+        relationship_types.sort_unstable();
+        relationship_types.dedup();
         let properties = json!({
             "fromPersonId": { "type": "string", "minLength": 1 },
             "toPersonId": { "type": "string", "minLength": 1 },
             "category": { "enum": RELATIONSHIP_CATEGORIES },
             "type": { "enum": relationship_types },
+            "relationTypeId": { "type": "string", "minLength": 1 },
+            "certainty": { "enum": RELATIONSHIP_CERTAINTY_VALUES },
+            "tradition": { "type": "string", "maxLength": MAX_RELATIONSHIP_TRADITION_CHARS },
             "start": date_schema,
             "end": date_schema,
             "placeId": { "type": "string", "minLength": 1 },
@@ -200,6 +270,14 @@ pub fn describe_resource(resource: Resource) -> Value {
             {
                 "if": { "properties": { "category": { "const": "partner" } }, "required": ["category"] },
                 "then": { "properties": { "type": { "enum": PARTNER_RELATIONSHIP_TYPES } } }
+            },
+            {
+                "if": { "properties": { "category": { "const": "association" } }, "required": ["category"] },
+                "then": { "properties": { "type": { "enum": ASSOCIATION_RELATIONSHIP_TYPES } }, "required": ["relationTypeId"] }
+            },
+            {
+                "if": { "properties": { "type": { "const": "custom" } }, "required": ["type"] },
+                "then": { "required": ["relationTypeId"] }
             }
         ]);
         return json!({
@@ -209,9 +287,10 @@ pub fn describe_resource(resource: Resource) -> Value {
             "systemFields": SYSTEM_FIELDS,
             "readableFields": [
                 "id", "projectId", "fromPersonId", "toPersonId", "category", "type",
+                "relationTypeId", "certainty", "tradition",
                 "start", "end", "placeId", "notes", "sourceIds", "updatedAt"
             ],
-            "filterFields": ["category", "type"],
+            "filterFields": ["category", "type", "relationTypeId", "certainty"],
             "includes": [],
             "writeSchemas": {
                 "add": {
@@ -429,11 +508,25 @@ pub fn writable_fields(resource: Resource) -> &'static [&'static str] {
             "toPersonId",
             "category",
             "type",
+            "relationTypeId",
+            "certainty",
+            "tradition",
             "start",
             "end",
             "placeId",
             "notes",
             "sourceIds",
+        ],
+        Resource::RelationType => &[
+            "topology",
+            "name",
+            "direction",
+            "fromRole",
+            "toRole",
+            "lineStyle",
+            "colorToken",
+            "description",
+            "sortOrder",
         ],
         Resource::Event => &[
             "type",
@@ -501,6 +594,16 @@ pub fn prepare_create_input(resource: Resource, input: &Value) -> CoreResult<Val
             object.entry("notes").or_insert(json!(""));
             validate_relationship(&normalized)?;
         }
+        Resource::RelationType => {
+            let object = normalized.as_object_mut().ok_or_else(|| {
+                CoreError::Validation("relation-type input must be an object".to_owned())
+            })?;
+            object.entry("fromRole").or_insert(json!(""));
+            object.entry("toRole").or_insert(json!(""));
+            object.entry("description").or_insert(json!(""));
+            object.entry("sortOrder").or_insert(json!(0));
+            validate_relation_type_value(&normalized)?;
+        }
         Resource::Source => {
             let object = normalized.as_object_mut().ok_or_else(|| {
                 CoreError::Validation("source input must be an object".to_owned())
@@ -531,6 +634,7 @@ pub fn validate_record(resource: Resource, value: &Value) -> CoreResult<()> {
         Resource::Person => validate_person(value)?,
         Resource::Event => validate_event(value)?,
         Resource::Relationship => validate_relationship(value)?,
+        Resource::RelationType => validate_relation_type_value(value)?,
         Resource::Source => validate_source(value)?,
         Resource::Citation => validate_citation(value)?,
         Resource::Place => crate::core::place::validate_coordinates(value.get("coordinates"))?,
@@ -679,6 +783,40 @@ fn validate_event(value: &Value) -> CoreResult<()> {
     Ok(())
 }
 
+fn validate_relation_type_value(value: &Value) -> CoreResult<()> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| CoreError::Validation("relationType must be an object".to_owned()))?;
+    validate_enum(object, "topology", RELATION_TYPE_TOPOLOGIES)?;
+    validate_enum(object, "direction", RELATION_TYPE_DIRECTIONS)?;
+    validate_enum(object, "lineStyle", RELATION_TYPE_LINE_STYLES)?;
+    validate_enum(object, "colorToken", RELATION_TYPE_COLOR_TOKENS)?;
+    validate_required_non_empty_string(object, "name", "relationType.name")?;
+    for field in ["fromRole", "toRole", "description"] {
+        validate_optional_string(object, field)?;
+    }
+    if let Some(sort_order) = object.get("sortOrder") {
+        let Some(number) = sort_order.as_i64() else {
+            return Err(CoreError::Validation(
+                "relationType.sortOrder must be an integer".to_owned(),
+            ));
+        };
+        if !(i64::from(MIN_RELATION_TYPE_SORT_ORDER)..=i64::from(MAX_RELATION_TYPE_SORT_ORDER))
+            .contains(&number)
+        {
+            return Err(CoreError::Validation(format!(
+                "relationType.sortOrder must be between {MIN_RELATION_TYPE_SORT_ORDER} and {MAX_RELATION_TYPE_SORT_ORDER}"
+            )));
+        }
+    }
+    let mut probe = value.clone();
+    if let Some(probe_obj) = probe.as_object_mut() {
+        probe_obj.entry("projectId").or_insert(json!("_"));
+    }
+    let mut parsed: RelationType = serde_json::from_value(probe)?;
+    normalize_and_validate_relation_type(&mut parsed)
+}
+
 fn validate_relationship(value: &Value) -> CoreResult<()> {
     let object = value
         .as_object()
@@ -690,10 +828,11 @@ fn validate_relationship(value: &Value) -> CoreResult<()> {
         .get("category")
         .and_then(Value::as_str)
         .expect("relationship category validated");
-    let allowed_types = if category == "parent" {
-        PARENT_RELATIONSHIP_TYPES
-    } else {
-        PARTNER_RELATIONSHIP_TYPES
+    let allowed_types = match category {
+        "parent" => PARENT_RELATIONSHIP_TYPES,
+        "partner" => PARTNER_RELATIONSHIP_TYPES,
+        "association" => ASSOCIATION_RELATIONSHIP_TYPES,
+        _ => unreachable!("relationship category validated"),
     };
     let relationship_type = object
         .get("type")
@@ -704,6 +843,42 @@ fn validate_relationship(value: &Value) -> CoreResult<()> {
             "relationship.type must be one of {} when category is {category}",
             allowed_types.join(", ")
         )));
+    }
+    if relationship_type == "custom" {
+        validate_required_non_empty_string(
+            object,
+            "relationTypeId",
+            "relationship.relationTypeId",
+        )?;
+    } else if object.contains_key("relationTypeId") {
+        return Err(CoreError::Validation(
+            "relationship.relationTypeId is only allowed when type is custom".to_owned(),
+        ));
+    }
+    if let Some(certainty) = object.get("certainty") {
+        let Some(certainty) = certainty.as_str() else {
+            return Err(CoreError::Validation(
+                "relationship.certainty must be a string".to_owned(),
+            ));
+        };
+        if RelationshipCertainty::parse(certainty).is_none() {
+            return Err(CoreError::Validation(format!(
+                "relationship.certainty must be one of: {}",
+                RELATIONSHIP_CERTAINTY_VALUES.join(", ")
+            )));
+        }
+    }
+    if let Some(tradition) = object.get("tradition") {
+        let Some(tradition) = tradition.as_str() else {
+            return Err(CoreError::Validation(
+                "relationship.tradition must be a string".to_owned(),
+            ));
+        };
+        if tradition.chars().count() > MAX_RELATIONSHIP_TRADITION_CHARS {
+            return Err(CoreError::Validation(format!(
+                "relationship.tradition must be at most {MAX_RELATIONSHIP_TRADITION_CHARS} characters"
+            )));
+        }
     }
     for field in ["start", "end"] {
         if let Some(date) = object.get(field) {
@@ -1008,7 +1183,9 @@ fn days_in_month(year: u32, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
+            29
+        }
         2 => 28,
         _ => 0,
     }
@@ -1328,5 +1505,103 @@ mod tests {
             invalid_citation,
             Err(CoreError::Validation(message)) if message.contains("person, relationship, event, career")
         ));
+    }
+
+    #[test]
+    fn relation_type_and_extended_relationship_contracts_validate_all_rules() {
+        let rt_desc = describe_resource(Resource::RelationType);
+        assert_eq!(rt_desc["schemaStatus"], "published");
+        assert!(rt_desc["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "myth-literature"));
+
+        let valid_rt = prepare_create_input(
+            Resource::RelationType,
+            &json!({
+                "topology": "association",
+                "name": "师徒",
+                "direction": "directed",
+                "fromRole": "师父",
+                "toRole": "徒弟",
+                "lineStyle": "dash_dot",
+                "colorToken": "amber"
+            }),
+        )
+        .expect("valid relation type");
+        assert_eq!(valid_rt["sortOrder"], 0);
+        assert_eq!(valid_rt["description"], "");
+
+        // parent cannot be symmetric
+        assert!(prepare_create_input(
+            Resource::RelationType,
+            &json!({
+                "topology": "parent",
+                "name": "非法对称亲子",
+                "direction": "symmetric",
+                "lineStyle": "solid",
+                "colorToken": "blue"
+            })
+        )
+        .is_err());
+
+        // partner cannot be directed
+        assert!(prepare_create_input(
+            Resource::RelationType,
+            &json!({
+                "topology": "partner",
+                "name": "非法有向伴侣",
+                "direction": "directed",
+                "fromRole": "甲",
+                "toRole": "乙",
+                "lineStyle": "solid",
+                "colorToken": "blue"
+            })
+        )
+        .is_err());
+
+        // association relationship requires type=custom and relationTypeId
+        let assoc = prepare_create_input(
+            Resource::Relationship,
+            &json!({
+                "fromPersonId": "silenus",
+                "toPersonId": "dionysus",
+                "category": "association",
+                "type": "custom",
+                "relationTypeId": "rt-mentor",
+                "certainty": "legendary",
+                "tradition": "古希腊狄俄尼索斯神话"
+            }),
+        )
+        .expect("valid association relationship");
+        assert_eq!(assoc["certainty"], "legendary");
+
+        // built-in relationship must not carry relationTypeId
+        assert!(prepare_create_input(
+            Resource::Relationship,
+            &json!({
+                "fromPersonId": "a",
+                "toPersonId": "b",
+                "category": "parent",
+                "type": "biological",
+                "relationTypeId": "rt-1"
+            })
+        )
+        .is_err());
+
+        // tradition > 120 chars rejected
+        let long_tradition = "史".repeat(121);
+        assert!(prepare_create_input(
+            Resource::Relationship,
+            &json!({
+                "fromPersonId": "a",
+                "toPersonId": "b",
+                "category": "parent",
+                "type": "biological",
+                "tradition": long_tradition
+            })
+        )
+        .is_err());
     }
 }

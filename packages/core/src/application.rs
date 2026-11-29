@@ -3,7 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -16,7 +16,14 @@ use crate::contract::{
 use crate::core::duplicate::{primary_name, score_duplicate_candidates, DuplicateCandidate};
 use crate::core::error::{CoreError, CoreResult};
 use crate::core::project::{NewProject, ProjectPatch, ProjectRecord};
-use crate::gedcom::{export_gedcom, read_gedcom, GedcomSummary, GEDCOM_EXTENSION};
+use crate::core::relation_type::{
+    normalize_and_validate_relation_type, normalize_relation_type_name,
+    normalize_relationship_endpoints, relationship_identity_key, PresetImportResult, RelationType,
+    RelationTypeUsage,
+};
+use crate::gedcom::{
+    export_gedcom, read_gedcom, summarize_gedcom_export, GedcomSummary, GEDCOM_EXTENSION,
+};
 use crate::project_format::{ProjectData, ProjectTree, ARCHIVE_EXTENSION};
 use crate::storage::{DesktopRecordChange, NormalizedState, Resource, Storage};
 
@@ -54,6 +61,28 @@ pub struct ImportedAttachmentContent {
 pub struct GedcomImportResult {
     pub project: ProjectRecord,
     pub summary: GedcomSummary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExistingProjectSummary {
+    pub id: String,
+    pub name: String,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectArchivePreview {
+    pub project_id: String,
+    pub project_name: String,
+    pub format_version: String,
+    pub people: usize,
+    pub relationships: usize,
+    pub relation_types: usize,
+    pub events: usize,
+    pub attachments: usize,
+    pub existing_project: Option<ExistingProjectSummary>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -141,10 +170,13 @@ impl ApplicationService {
                     .flatten()
                     .map(|person| json!({ "id": person["id"], "names": person["names"] }))
                     .collect::<Vec<_>>();
-                Ok(
-                    json!({ "revision": revision, "project": data.project, "people": people,
-                    "attachments": data.collections.get("attachments") }),
-                )
+                Ok(json!({
+                    "revision": revision,
+                    "project": data.project,
+                    "people": people,
+                    "attachments": data.collections.get("attachments"),
+                    "relationTypes": data.collections.get("relationTypes"),
+                }))
             }
             "savePlan" | "deletePlan" => {
                 let mut plans = self.get_project(&request.project_id)?.publication_plans;
@@ -369,25 +401,45 @@ impl ApplicationService {
                 )?;
                 let mut records = vec![(Resource::Person, person.clone())];
                 let mut relationship_ids = HashSet::new();
-                for entry in std::iter::once(&relationship).chain(additional_relationships) {
-                    validate_record(Resource::Relationship, entry)?;
-                    if required_record_string(entry, "projectId")? != project_id {
+                let relation_types = self.relation_types_by_id(project_id)?;
+                let mut relationship_keys = self
+                    .list_records(Resource::Relationship, project_id)?
+                    .iter()
+                    .map(|rel| {
+                        let rt = rel
+                            .get("relationTypeId")
+                            .and_then(Value::as_str)
+                            .and_then(|id| relation_types.get(id));
+                        relationship_identity_key(rel, rt)
+                    })
+                    .collect::<CoreResult<HashSet<_>>>()?;
+                let mut primary_relationship = None;
+                for (entry_index, entry) in std::iter::once(&relationship)
+                    .chain(additional_relationships)
+                    .enumerate()
+                {
+                    let mut entry = entry.clone();
+                    validate_record(Resource::Relationship, &entry)?;
+                    if required_record_string(&entry, "projectId")? != project_id {
                         return Err(CoreError::Validation(
                             "person and relationship must belong to the same project".to_owned(),
                         ));
                     }
-                    if !relationship_ids.insert(required_record_string(entry, "id")?) {
+                    let rel_id = required_record_string(&entry, "id")?.to_owned();
+                    if !relationship_ids.insert(rel_id.clone()) {
                         return Err(CoreError::Validation(
                             "quick-add relationship ids must be distinct".to_owned(),
                         ));
                     }
-                    if self.get_record(Resource::Relationship, required_record_string(entry, "id")?)?.is_some() {
+                    if self.get_record(Resource::Relationship, &rel_id)?.is_some() {
                         return Err(CoreError::Validation(
                             "quick-add requires a new relationship id".to_owned(),
                         ));
                     }
-                    let from = required_record_string(entry, "fromPersonId")?;
-                    let to = required_record_string(entry, "toPersonId")?;
+                    let rt = self.resolve_relationship_type(&entry, project_id, &relation_types)?;
+                    normalize_relationship_endpoints(&mut entry, rt)?;
+                    let from = required_record_string(&entry, "fromPersonId")?;
+                    let to = required_record_string(&entry, "toPersonId")?;
                     if from != person_id && to != person_id {
                         return Err(CoreError::Validation(
                             "relationship must reference the new person".to_owned(),
@@ -404,15 +456,35 @@ impl ApplicationService {
                         }
                     }
                     self.validate_optional_record_reference(
-                        "relationship", entry, "placeId", Resource::Place, project_id,
+                        "relationship",
+                        &entry,
+                        "placeId",
+                        Resource::Place,
+                        project_id,
                     )?;
                     self.validate_record_reference_array(
-                        "relationship", entry, "sourceIds", Resource::Source, project_id,
+                        "relationship",
+                        &entry,
+                        "sourceIds",
+                        Resource::Source,
+                        project_id,
                     )?;
-                    records.push((Resource::Relationship, entry.clone()));
+                    let key = relationship_identity_key(&entry, rt)?;
+                    if !relationship_keys.insert(key) {
+                        return Err(CoreError::Validation(
+                            "duplicate relationship already exists".to_owned(),
+                        ));
+                    }
+                    if entry_index == 0 {
+                        primary_relationship = Some(entry.clone());
+                    }
+                    records.push((Resource::Relationship, entry));
                 }
                 self.save_desktop_records(method, &records, expected_revision)?;
-                json!({ "person": person, "relationship": relationship })
+                json!({
+                    "person": person,
+                    "relationship": primary_relationship.unwrap_or(relationship)
+                })
             }
             "saveOrganizationWithCareer" => {
                 let organization = mutation_arg(args, 0)?.clone();
@@ -690,6 +762,196 @@ impl ApplicationService {
         self.storage.project_is_empty_for_replacement(id)
     }
 
+    pub fn list_relation_types(&self, project_id: &str) -> CoreResult<Vec<RelationType>> {
+        self.storage.list_relation_types(project_id)
+    }
+
+    pub fn get_relation_type(
+        &self,
+        project_id: &str,
+        relation_type_id: &str,
+    ) -> CoreResult<Option<RelationType>> {
+        self.storage.get_relation_type(project_id, relation_type_id)
+    }
+
+    pub fn save_relation_type(
+        &mut self,
+        relation_type: RelationType,
+        expected_revision: Option<i64>,
+    ) -> CoreResult<RelationType> {
+        let (saved, _) = self.storage.save_relation_type_with_change_set(
+            relation_type,
+            expected_revision,
+            "desktop",
+        )?;
+        Ok(saved)
+    }
+
+    pub fn save_relation_type_from_cli_if_revision(
+        &mut self,
+        relation_type: RelationType,
+        expected_revision: i64,
+    ) -> CoreResult<(RelationType, String)> {
+        self.storage.save_relation_type_with_change_set(
+            relation_type,
+            Some(expected_revision),
+            "cli",
+        )
+    }
+
+    pub fn delete_relation_type(
+        &mut self,
+        project_id: &str,
+        relation_type_id: &str,
+    ) -> CoreResult<()> {
+        self.storage.delete_relation_type_with_change_set(
+            project_id,
+            relation_type_id,
+            None,
+            "desktop",
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_relation_type_if_revision(
+        &mut self,
+        project_id: &str,
+        relation_type_id: &str,
+        expected_revision: i64,
+    ) -> CoreResult<()> {
+        self.storage.delete_relation_type_with_change_set(
+            project_id,
+            relation_type_id,
+            Some(expected_revision),
+            "desktop",
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_relation_type_from_cli_if_revision(
+        &mut self,
+        project_id: &str,
+        relation_type_id: &str,
+        expected_revision: i64,
+    ) -> CoreResult<String> {
+        self.storage.delete_relation_type_with_change_set(
+            project_id,
+            relation_type_id,
+            Some(expected_revision),
+            "cli",
+        )
+    }
+
+    pub fn get_relation_type_usage(
+        &self,
+        project_id: &str,
+        relation_type_id: &str,
+    ) -> CoreResult<RelationTypeUsage> {
+        self.storage
+            .get_relation_type_usage(project_id, relation_type_id)
+    }
+
+    pub fn import_relation_type_preset(
+        &mut self,
+        project_id: &str,
+        preset_key: &str,
+    ) -> CoreResult<PresetImportResult> {
+        let (result, _) = self
+            .storage
+            .import_relation_type_preset_with_change_set(project_id, preset_key, None, "desktop")?;
+        Ok(result)
+    }
+
+    pub fn import_relation_type_preset_if_revision(
+        &mut self,
+        project_id: &str,
+        preset_key: &str,
+        expected_revision: i64,
+    ) -> CoreResult<PresetImportResult> {
+        let (result, _) = self.storage.import_relation_type_preset_with_change_set(
+            project_id,
+            preset_key,
+            Some(expected_revision),
+            "desktop",
+        )?;
+        Ok(result)
+    }
+
+    pub fn import_relation_type_preset_from_cli_if_revision(
+        &mut self,
+        project_id: &str,
+        preset_key: &str,
+        expected_revision: i64,
+    ) -> CoreResult<(PresetImportResult, String)> {
+        self.storage.import_relation_type_preset_with_change_set(
+            project_id,
+            preset_key,
+            Some(expected_revision),
+            "cli",
+        )
+    }
+
+    fn relation_types_by_id(&self, project_id: &str) -> CoreResult<BTreeMap<String, RelationType>> {
+        Ok(self
+            .storage
+            .list_relation_types(project_id)?
+            .into_iter()
+            .map(|rt| (rt.id.clone(), rt))
+            .collect())
+    }
+
+    fn resolve_relationship_type<'a>(
+        &self,
+        relationship: &Value,
+        project_id: &str,
+        relation_types: &'a BTreeMap<String, RelationType>,
+    ) -> CoreResult<Option<&'a RelationType>> {
+        let category = required_record_string(relationship, "category")?;
+        let kind = required_record_string(relationship, "type")?;
+        if kind != "custom" {
+            return Ok(None);
+        }
+        let rt_id = required_record_string(relationship, "relationTypeId")?;
+        let rt = relation_types.get(rt_id).ok_or_else(|| {
+            CoreError::Validation(format!(
+                "relationship references missing relation-type in project {project_id}: {rt_id}"
+            ))
+        })?;
+        if rt.topology.as_str() != category {
+            return Err(CoreError::Validation(format!(
+                "relationship category '{category}' does not match relationType topology '{}'",
+                rt.topology.as_str()
+            )));
+        }
+        Ok(Some(rt))
+    }
+
+    fn ensure_unique_relationship(
+        &self,
+        relationship: &Value,
+        project_id: &str,
+        relation_types: &BTreeMap<String, RelationType>,
+    ) -> CoreResult<()> {
+        let rt = self.resolve_relationship_type(relationship, project_id, relation_types)?;
+        let target_key = relationship_identity_key(relationship, rt)?;
+        let target_id = relationship.get("id").and_then(Value::as_str);
+        for existing in self.list_records(Resource::Relationship, project_id)? {
+            if target_id.is_some() && existing.get("id").and_then(Value::as_str) == target_id {
+                continue;
+            }
+            let existing_rt = existing
+                .get("relationTypeId")
+                .and_then(Value::as_str)
+                .and_then(|id| relation_types.get(id));
+            if relationship_identity_key(&existing, existing_rt)? == target_key {
+                return Err(CoreError::Validation(
+                    "duplicate relationship already exists".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn list_records(&self, resource: Resource, project_id: &str) -> CoreResult<Vec<Value>> {
         self.storage
             .list_records(resource, project_id)
@@ -757,6 +1019,7 @@ impl ApplicationService {
         }
 
         let expected_revision = self.data_revision()?;
+        let relation_types = self.relation_types_by_id(project_id)?;
         let mut reference_ids = BTreeMap::new();
         let mut known_people = self
             .list_records(Resource::Person, project_id)?
@@ -766,7 +1029,13 @@ impl ApplicationService {
         let mut relationship_keys = self
             .list_records(Resource::Relationship, project_id)?
             .iter()
-            .map(relationship_identity)
+            .map(|rel| {
+                let rt = rel
+                    .get("relationTypeId")
+                    .and_then(Value::as_str)
+                    .and_then(|id| relation_types.get(id));
+                relationship_identity_key(rel, rt)
+            })
             .collect::<CoreResult<HashSet<_>>>()?;
         let mut planned = Vec::with_capacity(actions.len());
 
@@ -846,13 +1115,19 @@ impl ApplicationService {
             if resource == Resource::Person {
                 known_people.insert(id.clone());
             } else {
+                let rt = self
+                    .resolve_relationship_type(&record, project_id, &relation_types)
+                    .map_err(|error| {
+                        CoreError::Validation(format!("{location}.payload: {error}"))
+                    })?;
+                normalize_relationship_endpoints(&mut record, rt)?;
                 self.validate_batch_relationship_references(
                     &record,
                     project_id,
                     &known_people,
                     &location,
                 )?;
-                let key = relationship_identity(&record)?;
+                let key = relationship_identity_key(&record, rt)?;
                 if !relationship_keys.insert(key) {
                     return Err(CoreError::Validation(format!(
                         "{location} duplicates an existing or earlier relationship"
@@ -924,6 +1199,7 @@ impl ApplicationService {
             ));
         }
         self.get_project(&plan.project_id)?;
+        let relation_types = self.relation_types_by_id(&plan.project_id)?;
         let mut known_people = self
             .list_records(Resource::Person, &plan.project_id)?
             .into_iter()
@@ -932,7 +1208,13 @@ impl ApplicationService {
         let mut relationship_keys = self
             .list_records(Resource::Relationship, &plan.project_id)?
             .iter()
-            .map(relationship_identity)
+            .map(|rel| {
+                let rt = rel
+                    .get("relationTypeId")
+                    .and_then(Value::as_str)
+                    .and_then(|id| relation_types.get(id));
+                relationship_identity_key(rel, rt)
+            })
             .collect::<CoreResult<HashSet<_>>>()?;
         let mut declared_refs = BTreeMap::new();
         for (index, action) in plan.actions.iter().enumerate() {
@@ -960,13 +1242,18 @@ impl ApplicationService {
             if action.resource == Resource::Person {
                 known_people.insert(action.id.clone());
             } else {
+                let rt = self
+                    .resolve_relationship_type(&action.record, &plan.project_id, &relation_types)
+                    .map_err(|error| {
+                        CoreError::Validation(format!("{location}.payload: {error}"))
+                    })?;
                 self.validate_batch_relationship_references(
                     &action.record,
                     &plan.project_id,
                     &known_people,
                     &location,
                 )?;
-                if !relationship_keys.insert(relationship_identity(&action.record)?) {
+                if !relationship_keys.insert(relationship_identity_key(&action.record, rt)?) {
                     return Err(CoreError::Validation(format!(
                         "{location} duplicates an existing or earlier relationship"
                     )));
@@ -1101,6 +1388,24 @@ impl ApplicationService {
                 project_id,
             )?;
         }
+        if relationship.get("type").and_then(Value::as_str) == Some("custom") {
+            let relation_type_id = required_record_string(relationship, "relationTypeId")?;
+            let relation_type = self
+                .storage
+                .get_relation_type(project_id, relation_type_id)?
+                .ok_or_else(|| {
+                    CoreError::Validation(format!(
+                        "relationship references missing relation-type: {relation_type_id}"
+                    ))
+                })?;
+            let category = required_record_string(relationship, "category")?;
+            if relation_type.topology.as_str() != category {
+                return Err(CoreError::Validation(format!(
+                    "relationship category '{category}' does not match relationType topology '{}'",
+                    relation_type.topology.as_str()
+                )));
+            }
+        }
         if let Some(place_id) = relationship.get("placeId").and_then(Value::as_str) {
             self.validate_same_project_reference(
                 "relationship",
@@ -1211,12 +1516,30 @@ impl ApplicationService {
         data: &Value,
         expected_revision: i64,
     ) -> CoreResult<String> {
-        self.validate_record(resource, data)?;
+        if resource == Resource::RelationType {
+            let mut value = data.clone();
+            if let Some(object) = value.as_object_mut() {
+                object.insert("id".to_owned(), json!(id));
+                object.insert("projectId".to_owned(), json!(project_id));
+            }
+            let relation_type: RelationType = serde_json::from_value(value)?;
+            let (_, change_set_id) =
+                self.save_relation_type_from_cli_if_revision(relation_type, expected_revision)?;
+            return Ok(change_set_id);
+        }
+        let mut normalized = data.clone();
+        self.validate_record(resource, &normalized)?;
+        if resource == Resource::Relationship {
+            let relation_types = self.relation_types_by_id(project_id)?;
+            let rt = self.resolve_relationship_type(&normalized, project_id, &relation_types)?;
+            normalize_relationship_endpoints(&mut normalized, rt)?;
+            self.ensure_unique_relationship(&normalized, project_id, &relation_types)?;
+        }
         self.storage.put_record_with_change_set_if_revision(
             resource,
             id,
             project_id,
-            data,
+            &normalized,
             expected_revision,
             "cli",
         )
@@ -1247,6 +1570,13 @@ impl ApplicationService {
         project_id: &str,
         expected_revision: i64,
     ) -> CoreResult<String> {
+        if resource == Resource::RelationType {
+            return self.delete_relation_type_from_cli_if_revision(
+                project_id,
+                id,
+                expected_revision,
+            );
+        }
         self.storage.delete_record_with_change_set_if_revision(
             resource,
             id,
@@ -1265,6 +1595,13 @@ impl ApplicationService {
     ) -> CoreResult<Value> {
         strip_runtime_media_record(resource, &mut record);
         self.validate_desktop_record(resource, &record)?;
+        if resource == Resource::Relationship {
+            let project_id = required_record_string(&record, "projectId")?.to_owned();
+            let relation_types = self.relation_types_by_id(&project_id)?;
+            let rt = self.resolve_relationship_type(&record, &project_id, &relation_types)?;
+            normalize_relationship_endpoints(&mut record, rt)?;
+            self.ensure_unique_relationship(&record, &project_id, &relation_types)?;
+        }
         self.save_desktop_records(operation, &[(resource, record.clone())], expected_revision)?;
         Ok(record)
     }
@@ -1534,9 +1871,11 @@ impl ApplicationService {
             self.get_project(project_id)?;
             return Ok(());
         }
-        let resource = Resource::parse(target_type).ok_or_else(|| {
-            CoreError::Validation(format!("unsupported attachment target type: {target_type}"))
-        })?;
+        let resource = Resource::parse(target_type)
+            .filter(|resource| *resource != Resource::RelationType)
+            .ok_or_else(|| {
+                CoreError::Validation(format!("unsupported attachment target type: {target_type}"))
+            })?;
         self.validate_same_project_reference("attachment link", resource, target_id, project_id)
     }
 
@@ -1878,6 +2217,7 @@ impl ApplicationService {
             .join(content_hash))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_local_attachment_file_if_revision(
         &mut self,
         project_id: &str,
@@ -1929,19 +2269,95 @@ impl ApplicationService {
             .write_archive(destination.as_ref())
     }
 
+    pub fn preview_project_archive(
+        &self,
+        source: impl AsRef<Path>,
+    ) -> CoreResult<ProjectArchivePreview> {
+        let source = source.as_ref();
+        validate_archive_extension(source)?;
+        let tree = ProjectTree::read_archive(source)?;
+        let format_version = tree.format_version()?;
+        let data = tree.parse_project_data()?;
+        let project_id = data.project_id()?.to_owned();
+        let project_name = data
+            .project
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("未命名项目")
+            .to_owned();
+        let existing_project = match self.storage.get_project(&project_id) {
+            Ok(existing) => Some(ExistingProjectSummary {
+                id: existing.id,
+                name: existing.name,
+                updated_at: existing.updated_at,
+            }),
+            Err(CoreError::NotFound { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        let count = |collection: &str| {
+            data.collections
+                .get(collection)
+                .map_or(0, |items| items.len())
+        };
+        Ok(ProjectArchivePreview {
+            project_id,
+            project_name,
+            format_version,
+            people: count("people"),
+            relationships: count("relationships"),
+            relation_types: count("relationTypes"),
+            events: count("events"),
+            attachments: count("attachments"),
+            existing_project,
+        })
+    }
+
     pub fn import_project_archive(
         &mut self,
         source: impl AsRef<Path>,
         overwrite: bool,
     ) -> CoreResult<ProjectRecord> {
         let source = source.as_ref();
-        if source.extension().and_then(|value| value.to_str()) != Some(ARCHIVE_EXTENSION) {
-            return Err(crate::core::error::CoreError::Validation(format!(
-                "project archive must use .{ARCHIVE_EXTENSION}"
-            )));
-        }
+        validate_archive_extension(source)?;
         let tree = ProjectTree::read_archive(source)?;
         self.import_project_tree(&tree, overwrite)
+    }
+
+    pub fn import_project_archive_as_copy(
+        &mut self,
+        source: impl AsRef<Path>,
+        new_name: Option<&str>,
+    ) -> CoreResult<ProjectRecord> {
+        let source = source.as_ref();
+        validate_archive_extension(source)?;
+        let tree = ProjectTree::read_archive(source)?;
+        let mut data = tree.parse_project_data()?;
+        sanitize_project_data(&mut data);
+        let fallback_name = data
+            .project
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| format!("{name}（副本）"));
+        let effective_name = new_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .or(fallback_name);
+        let new_project_id = data.remap_for_copy(effective_name.as_deref())?;
+        let now = OffsetDateTime::now_utc().format(&Rfc3339)?;
+        if let Some(project_object) = data.project.as_object_mut() {
+            project_object.insert("createdAt".to_owned(), Value::String(now.clone()));
+            project_object.insert("updatedAt".to_owned(), Value::String(now));
+        }
+        let installed =
+            tree.install_attachments(&self.data_directory.join("attachments"), &new_project_id)?;
+        self.storage.replace_project_data(&data, false)?;
+        installed.commit();
+        self.storage.get_project(&new_project_id)
     }
 
     pub fn import_project_archive_if_revision(
@@ -1951,11 +2367,7 @@ impl ApplicationService {
         expected_revision: i64,
     ) -> CoreResult<ProjectRecord> {
         let source = source.as_ref();
-        if source.extension().and_then(|value| value.to_str()) != Some(ARCHIVE_EXTENSION) {
-            return Err(crate::core::error::CoreError::Validation(format!(
-                "project archive must use .{ARCHIVE_EXTENSION}"
-            )));
-        }
+        validate_archive_extension(source)?;
         let tree = ProjectTree::read_archive(source)?;
         self.import_project_tree_if_revision(&tree, overwrite, expected_revision)
     }
@@ -2012,6 +2424,12 @@ impl ApplicationService {
         self.storage.get_project(&project_id)
     }
 
+    pub fn preview_project_gedcom_export(&self, project_id: &str) -> CoreResult<GedcomSummary> {
+        let mut data = self.storage.export_project_data(project_id)?;
+        sanitize_project_data(&mut data);
+        Ok(summarize_gedcom_export(&data))
+    }
+
     pub fn export_project_gedcom(
         &self,
         project_id: &str,
@@ -2031,7 +2449,7 @@ impl ApplicationService {
         temporary
             .persist(destination)
             .map_err(|error| CoreError::Io(error.error))?;
-        Ok(gedcom_export_summary(&data))
+        Ok(summarize_gedcom_export(&data))
     }
 
     pub fn import_project_gedcom(
@@ -2111,6 +2529,19 @@ fn build_snapshot(
     Ok(snapshot)
 }
 
+fn validate_archive_extension(source: &Path) -> CoreResult<()> {
+    let valid = source
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(ARCHIVE_EXTENSION));
+    if !valid {
+        return Err(CoreError::Validation(format!(
+            "project archive must use .{ARCHIVE_EXTENSION}"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_gedcom_destination(destination: &Path) -> CoreResult<()> {
     if !destination.is_absolute() {
         return Err(CoreError::Validation(
@@ -2128,46 +2559,6 @@ fn validate_gedcom_destination(destination: &Path) -> CoreResult<()> {
         ));
     }
     Ok(())
-}
-
-fn gedcom_export_summary(data: &ProjectData) -> GedcomSummary {
-    let unsupported_count = [
-        "organizations",
-        "careers",
-        "personTitles",
-        "events",
-        "sources",
-        "citations",
-        "attachments",
-        "attachmentLinks",
-        "issues",
-    ]
-    .into_iter()
-    .map(|collection| data.collections[collection].len())
-    .sum::<usize>();
-    let mut warnings: Vec<String> = (unsupported_count > 0)
-        .then(|| {
-            format!(
-                "{unsupported_count} 条 Branchloom 扩展记录不属于首版 GEDCOM 映射范围，完整备份请使用 .blp 项目包"
-            )
-        })
-        .into_iter()
-        .collect();
-    let coordinate_count = data.collections["places"]
-        .iter()
-        .filter(|place| place.get("coordinates").is_some())
-        .count();
-    if coordinate_count > 0 {
-        warnings.push(format!(
-            "{coordinate_count} 个地点的 GPS 坐标不会写入 GEDCOM，完整备份请使用 .blp 项目包"
-        ));
-    }
-    GedcomSummary {
-        people: data.collections["people"].len(),
-        relationships: data.collections["relationships"].len(),
-        places: data.collections["places"].len(),
-        warnings,
-    }
 }
 
 fn resolve_batch_references(
@@ -2231,32 +2622,6 @@ fn batch_action_id(
         &hex[17..20],
         &hex[20..32]
     )
-}
-
-fn relationship_identity(value: &Value) -> CoreResult<String> {
-    let category = value
-        .get("category")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            CoreError::Validation("relationship.category must be a string".to_owned())
-        })?;
-    let from = value
-        .get("fromPersonId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            CoreError::Validation("relationship.fromPersonId must be a string".to_owned())
-        })?;
-    let to = value
-        .get("toPersonId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            CoreError::Validation("relationship.toPersonId must be a string".to_owned())
-        })?;
-    if category == "partner" && from > to {
-        Ok(format!("{category}:{to}:{from}"))
-    } else {
-        Ok(format!("{category}:{from}:{to}"))
-    }
 }
 
 fn sanitize_normalized_state(mut state: NormalizedState) -> CoreResult<NormalizedState> {
@@ -2353,6 +2718,7 @@ fn strip_null_project_record(value: &mut Value) {
         "defaultPersonId",
         "lastBackupAt",
         "backupSchedule",
+        "displayStyle",
     ] {
         if project.get(key).is_some_and(Value::is_null) {
             project.remove(key);
@@ -2426,6 +2792,11 @@ fn validate_normalized_state_for_synchronization(state: &Value) -> CoreResult<()
             "relationship",
             Some(Resource::Relationship),
         ),
+        (
+            "relationTypes",
+            "relation-type",
+            Some(Resource::RelationType),
+        ),
         ("events", "event", Some(Resource::Event)),
         ("places", "place", Some(Resource::Place)),
         ("sources", "source", Some(Resource::Source)),
@@ -2436,11 +2807,19 @@ fn validate_normalized_state_for_synchronization(state: &Value) -> CoreResult<()
         ("issues", "issue", None),
     ];
     let mut index = BTreeMap::<(&'static str, String), String>::new();
+    let mut relation_types_by_id = BTreeMap::<String, RelationType>::new();
+    let mut relation_type_names =
+        HashSet::<(String, crate::core::relation_type::RelationTopology, String)>::new();
     for (collection, entity_type, resource) in collections {
-        let records = state
-            .get(collection)
-            .and_then(Value::as_array)
-            .ok_or_else(|| CoreError::Validation(format!("{collection} must be an array")))?;
+        let records = if collection == "relationTypes" && state.get(collection).is_none() {
+            &[][..]
+        } else {
+            state
+                .get(collection)
+                .and_then(Value::as_array)
+                .ok_or_else(|| CoreError::Validation(format!("{collection} must be an array")))?
+                .as_slice()
+        };
         for record in records {
             let id = required_record_string(record, "id")?;
             let project_id = if entity_type == "issue" {
@@ -2473,7 +2852,7 @@ fn validate_normalized_state_for_synchronization(state: &Value) -> CoreResult<()
                 )));
             }
             if index
-                .insert((entity_type, id.to_owned()), project_id)
+                .insert((entity_type, id.to_owned()), project_id.clone())
                 .is_some()
             {
                 return Err(CoreError::Validation(format!(
@@ -2485,6 +2864,7 @@ fn validate_normalized_state_for_synchronization(state: &Value) -> CoreResult<()
                     resource,
                     Resource::Person
                         | Resource::Relationship
+                        | Resource::RelationType
                         | Resource::Event
                         | Resource::Source
                         | Resource::Citation
@@ -2492,6 +2872,23 @@ fn validate_normalized_state_for_synchronization(state: &Value) -> CoreResult<()
                 ) {
                     validate_record(resource, record)?;
                 }
+            }
+            if entity_type == "relation-type" {
+                let mut rt: RelationType = serde_json::from_value(record.clone())?;
+                normalize_and_validate_relation_type(&mut rt)?;
+                let key = (
+                    project_id,
+                    rt.topology,
+                    normalize_relation_type_name(&rt.name),
+                );
+                if !relation_type_names.insert(key) {
+                    return Err(CoreError::Validation(format!(
+                        "duplicate relation type name '{}' for topology '{}'",
+                        rt.name,
+                        rt.topology.as_str()
+                    )));
+                }
+                relation_types_by_id.insert(id.to_owned(), rt);
             }
         }
     }
@@ -2565,6 +2962,25 @@ fn validate_normalized_state_for_synchronization(state: &Value) -> CoreResult<()
     for relationship in records("relationships") {
         check_field("relationship", relationship, "fromPersonId", "person", true)?;
         check_field("relationship", relationship, "toPersonId", "person", true)?;
+        if relationship.get("type").and_then(Value::as_str) == Some("custom") {
+            check_field(
+                "relationship",
+                relationship,
+                "relationTypeId",
+                "relation-type",
+                true,
+            )?;
+            let rt_id = required_record_string(relationship, "relationTypeId")?;
+            let category = required_record_string(relationship, "category")?;
+            if let Some(rt) = relation_types_by_id.get(rt_id) {
+                if rt.topology.as_str() != category {
+                    return Err(CoreError::Validation(format!(
+                        "relationship category '{category}' does not match relationType topology '{}'",
+                        rt.topology.as_str()
+                    )));
+                }
+            }
+        }
         check_field("relationship", relationship, "placeId", "place", false)?;
         check_array("relationship", relationship, "sourceIds", "source")?;
     }
@@ -2642,7 +3058,7 @@ fn canonical_normalized_target_type(value: &str) -> Option<&'static str> {
     }
 }
 
-fn mutation_arg<'a>(args: &'a [Value], index: usize) -> CoreResult<&'a Value> {
+fn mutation_arg(args: &[Value], index: usize) -> CoreResult<&Value> {
     args.get(index).ok_or_else(|| {
         CoreError::Validation(format!("desktop mutation argument {index} is required"))
     })
@@ -2670,6 +3086,7 @@ fn desktop_collection(resource: Resource) -> &'static str {
         Resource::Career => "careers",
         Resource::Title => "personTitles",
         Resource::Relationship => "relationships",
+        Resource::RelationType => "relationTypes",
         Resource::Event => "events",
         Resource::Place => "places",
         Resource::Source => "sources",
@@ -3704,5 +4121,625 @@ mod tests {
             Err(CoreError::Validation(message)) if message.contains("another project")
         ));
         assert_eq!(service.data_revision().unwrap(), revision);
+    }
+
+    #[test]
+    fn relation_type_lifecycle_locks_and_deletion_protection() {
+        use crate::core::relation_type::{
+            RelationColorToken, RelationDirection, RelationLineStyle, RelationTopology,
+            RelationType,
+        };
+
+        let directory = tempdir().expect("temporary directory");
+        let mut service =
+            ApplicationService::open(directory.path().join("rt.sqlite3")).expect("open");
+        service
+            .create_project_with_id(
+                "project-rt".to_owned(),
+                NewProject {
+                    name: "词表测试".to_owned(),
+                    description: String::new(),
+                },
+            )
+            .expect("create project");
+        service
+            .create_project_with_id(
+                "project-other".to_owned(),
+                NewProject {
+                    name: "另一项目".to_owned(),
+                    description: String::new(),
+                },
+            )
+            .expect("create other project");
+
+        // Import myth-literature preset and verify idempotency.
+        let first = service
+            .import_relation_type_preset("project-rt", "myth-literature")
+            .expect("first preset import");
+        assert_eq!(first.created.len(), 6);
+        assert!(first.skipped_names.is_empty());
+
+        let rev_after_first = service.data_revision().unwrap();
+        let second = service
+            .import_relation_type_preset("project-rt", "myth-literature")
+            .expect("second idempotent preset import");
+        assert!(second.created.is_empty());
+        assert_eq!(second.skipped_names.len(), 6);
+        assert_eq!(service.data_revision().unwrap(), rev_after_first);
+
+        // Create custom type and verify normalized name uniqueness per (project, topology).
+        let created = service
+            .save_relation_type(
+                RelationType {
+                    id: String::new(),
+                    project_id: "project-rt".to_owned(),
+                    topology: RelationTopology::Association,
+                    name: "  Ally  ".to_owned(),
+                    direction: RelationDirection::Symmetric,
+                    from_role: String::new(),
+                    to_role: String::new(),
+                    line_style: RelationLineStyle::Dotted,
+                    color_token: RelationColorToken::Green,
+                    description: "同盟".to_owned(),
+                    sort_order: -5,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                },
+                None,
+            )
+            .expect("create custom relation type");
+        assert_eq!(created.name, "Ally");
+        assert!(!created.id.is_empty());
+
+        // Duplicate normalized name in same project + same topology rejected.
+        assert!(matches!(
+            service.save_relation_type(
+                RelationType {
+                    id: String::new(),
+                    name: " a l l y ".to_owned(),
+                    ..created.clone()
+                },
+                None
+            ),
+            Err(CoreError::Validation(msg)) if msg.contains("duplicate relation type name")
+        ));
+
+        // Same name in different topology (partner) or different project is allowed!
+        service
+            .save_relation_type(
+                RelationType {
+                    id: String::new(),
+                    topology: RelationTopology::Partner,
+                    name: "ally".to_owned(),
+                    direction: RelationDirection::Symmetric,
+                    ..created.clone()
+                },
+                None,
+            )
+            .expect("same name in partner topology allowed");
+        service
+            .save_relation_type(
+                RelationType {
+                    id: String::new(),
+                    project_id: "project-other".to_owned(),
+                    name: "ally".to_owned(),
+                    ..created.clone()
+                },
+                None,
+            )
+            .expect("same name in another project allowed");
+
+        // Verify deterministic sorting: sortOrder asc, name asc, id asc.
+        let listed = service.list_relation_types("project-rt").expect("list");
+        assert_eq!(listed[0].id, created.id); // sort_order -5 comes first
+
+        // Seed two people and a custom relationship referencing `created`.
+        for (id, name) in [("p-b", "乙"), ("p-a", "甲")] {
+            service
+                .put_record(
+                    Resource::Person,
+                    id,
+                    "project-rt",
+                    &json!({
+                        "id": id,
+                        "projectId": "project-rt",
+                        "names": [{ "value": name, "type": "personal", "primary": true }],
+                        "sex": "unknown",
+                        "status": "unknown",
+                        "biography": "",
+                        "notes": "",
+                        "updatedAt": "2026-11-23T15:00:00Z"
+                    }),
+                )
+                .expect("put person");
+        }
+        let rev = service.data_revision().unwrap();
+        let saved_rel = service
+            .apply_desktop_mutation_if_revision(
+                "saveRelationship",
+                &json!([{
+                    "id": "rel-ally",
+                    "projectId": "project-rt",
+                    "fromPersonId": "p-b",
+                    "toPersonId": "p-a",
+                    "category": "association",
+                    "type": "custom",
+                    "relationTypeId": created.id,
+                    "sourceIds": [],
+                    "notes": ""
+                }]),
+                rev,
+            )
+            .expect("save symmetric association");
+        // Symmetric endpoints normalized lexicographically (p-a <= p-b).
+        assert_eq!(saved_rel.result["fromPersonId"], "p-a");
+        assert_eq!(saved_rel.result["toPersonId"], "p-b");
+
+        // Attach a publication plan referencing `created.id`.
+        let plan_id = "019a1100-0000-7000-8000-000000000099";
+        let plan = json!({
+            "id": plan_id,
+            "name": "测试方案",
+            "format": "chart",
+            "title": "关系网",
+            "subtitle": "",
+            "editor": "",
+            "edition": "",
+            "date": "",
+            "preface": "",
+            "scope": {
+                "mode": "all",
+                "roots": [],
+                "generations": null,
+                "startGeneration": 1,
+                "partners": true,
+                "parentTypes": ["biological"],
+                "associationMode": "withinSelected",
+                "customRelationTypeIds": [created.id],
+                "exclude": []
+            },
+            "chapters": ["tree"],
+            "fields": ["names"],
+            "paper": { "widthMm": 210.0, "heightMm": 297.0, "marginMm": 18.0, "gutterMm": 8.0, "fontSize": 12.0, "duplex": false },
+            "chart": { "tiled": true, "fontSize": 10.0, "overlapMm": 5.0, "associationLineTypeIds": [created.id] },
+            "coverAttachmentId": null,
+            "images": [],
+            "appendices": []
+        });
+        let rev = service.data_revision().unwrap();
+        service
+            .update_project_value_if_revision(
+                "project-rt",
+                &json!({ "publicationPlans": [plan] }),
+                rev,
+            )
+            .expect("attach plan");
+
+        let usage = service
+            .get_relation_type_usage("project-rt", &created.id)
+            .expect("usage");
+        assert_eq!(usage.relationships, 1);
+        assert_eq!(usage.publication_plans, 1);
+
+        // Editing name/description while referenced is allowed, but changing direction or topology is locked!
+        let renamed = service
+            .save_relation_type(
+                RelationType {
+                    name: "盟友".to_owned(),
+                    description: "更新说明".to_owned(),
+                    ..created.clone()
+                },
+                None,
+            )
+            .expect("rename while referenced");
+        assert_eq!(renamed.name, "盟友");
+
+        assert!(matches!(
+            service.save_relation_type(
+                RelationType {
+                    direction: RelationDirection::Directed,
+                    from_role: "甲".to_owned(),
+                    to_role: "乙".to_owned(),
+                    ..renamed.clone()
+                },
+                None
+            ),
+            Err(CoreError::Validation(msg)) if msg.contains("topology or direction")
+        ));
+        assert!(matches!(
+            service.save_relation_type(
+                RelationType {
+                    topology: RelationTopology::Partner,
+                    ..renamed.clone()
+                },
+                None
+            ),
+            Err(CoreError::Validation(msg)) if msg.contains("topology or direction")
+        ));
+
+        // Deleting while referenced by relationship fails with RELATION_TYPE_IN_USE and structured details.
+        let delete_err = service
+            .delete_relation_type("project-rt", &created.id)
+            .expect_err("must reject delete in use");
+        assert!(delete_err.to_string().contains("RELATION_TYPE_IN_USE"));
+        assert!(matches!(
+            delete_err,
+            CoreError::RelationTypeInUse {
+                relationships: 1,
+                publication_plans: 1,
+                ref relationship_ids,
+                ..
+            } if relationship_ids == &["rel-ally"]
+        ));
+
+        // Remove the referencing relationship -> delete succeeds even though PublicationPlan still references it,
+        // and PublicationPlan is NOT silently rewritten.
+        service
+            .delete_record(Resource::Relationship, "rel-ally")
+            .expect("delete relationship");
+        service
+            .delete_relation_type("project-rt", &created.id)
+            .expect("delete unused relation type");
+        assert!(service
+            .get_relation_type("project-rt", &created.id)
+            .unwrap()
+            .is_none());
+        let project_after = service.get_project("project-rt").unwrap();
+        assert_eq!(
+            project_after.publication_plans[0]["scope"]["customRelationTypeIds"][0],
+            created.id
+        );
+    }
+
+    #[test]
+    fn dionysus_mythology_fixture_supports_multi_edges_cycles_self_loops_and_atomic_batch() {
+        let directory = tempdir().expect("temporary directory");
+        let mut service =
+            ApplicationService::open(directory.path().join("dionysus.sqlite3")).expect("open");
+        service
+            .create_project_with_id(
+                "project-myth".to_owned(),
+                NewProject {
+                    name: "酒神颂神话人物网".to_owned(),
+                    description: String::new(),
+                },
+            )
+            .expect("create project");
+        let preset = service
+            .import_relation_type_preset("project-myth", "myth-literature")
+            .expect("import myth preset");
+        let rt_id = |name: &str| {
+            preset
+                .created
+                .iter()
+                .find(|rt| rt.name == name)
+                .expect("preset item")
+                .id
+                .clone()
+        };
+        let rt_rebirth = rt_id("二次孕育");
+        let rt_mentor = rt_id("师徒");
+        let rt_worship = rt_id("神祇与信徒");
+        let rt_rival = rt_id("宿敌");
+        let rt_avatar = rt_id("化身");
+
+        // Atomic batch creating Dionysus/Olympian cast + multi-partner, consanguineous marriage,
+        // legendary traditions, self-loop, kinship cycle, non-kin characters, and multi-edges between same pair.
+        let batch_input = json!({
+            "actions": [
+                { "resource": "person", "action": "create", "ref": "cronus", "payload": { "names": [{ "value": "克洛诺斯", "type": "personal", "primary": true }] } },
+                { "resource": "person", "action": "create", "ref": "zeus", "payload": { "names": [{ "value": "宙斯", "type": "personal", "primary": true }] } },
+                { "resource": "person", "action": "create", "ref": "hera", "payload": { "names": [{ "value": "赫拉", "type": "personal", "primary": true }] } },
+                { "resource": "person", "action": "create", "ref": "semele", "payload": { "names": [{ "value": "塞墨勒", "type": "personal", "primary": true }] } },
+                { "resource": "person", "action": "create", "ref": "persephone", "payload": { "names": [{ "value": "珀耳塞福涅", "type": "personal", "primary": true }] } },
+                { "resource": "person", "action": "create", "ref": "dionysus", "payload": { "names": [{ "value": "狄俄尼索斯", "type": "personal", "primary": true }] } },
+                { "resource": "person", "action": "create", "ref": "silenus", "payload": { "names": [{ "value": "西勒诺斯", "type": "personal", "primary": true }] } },
+                { "resource": "person", "action": "create", "ref": "maenads", "payload": { "names": [{ "value": "迈那得斯", "type": "personal", "primary": true }] } },
+                { "resource": "person", "action": "create", "ref": "pentheus", "payload": { "names": [{ "value": "彭透斯", "type": "personal", "primary": true }] } },
+
+                // Siblings + spouses (Zeus & Hera)
+                { "resource": "relationship", "action": "add", "payload": { "fromPersonId": { "ref": "cronus" }, "toPersonId": { "ref": "zeus" }, "category": "parent", "type": "biological" } },
+                { "resource": "relationship", "action": "add", "payload": { "fromPersonId": { "ref": "cronus" }, "toPersonId": { "ref": "hera" }, "category": "parent", "type": "biological" } },
+                { "resource": "relationship", "action": "add", "payload": { "fromPersonId": { "ref": "zeus" }, "toPersonId": { "ref": "hera" }, "category": "partner", "type": "married" } },
+                // Multi-partner (Zeus with Semele & Persephone)
+                { "resource": "relationship", "action": "add", "payload": { "fromPersonId": { "ref": "zeus" }, "toPersonId": { "ref": "semele" }, "category": "partner", "type": "partner" } },
+                { "resource": "relationship", "action": "add", "payload": { "fromPersonId": { "ref": "zeus" }, "toPersonId": { "ref": "persephone" }, "category": "partner", "type": "partner", "certainty": "legendary", "tradition": "俄耳甫斯教传统" } },
+                // Custom parent (二次孕育) + legendary tradition
+                { "resource": "relationship", "action": "add", "payload": { "fromPersonId": { "ref": "zeus" }, "toPersonId": { "ref": "dionysus" }, "category": "parent", "type": "custom", "relationTypeId": rt_rebirth, "certainty": "legendary", "tradition": "欧里庇得斯《酒神的伴侣》" } },
+                { "resource": "relationship", "action": "add", "payload": { "fromPersonId": { "ref": "semele" }, "toPersonId": { "ref": "dionysus" }, "category": "parent", "type": "biological" } },
+                { "resource": "relationship", "action": "add", "payload": { "fromPersonId": { "ref": "persephone" }, "toPersonId": { "ref": "dionysus" }, "category": "parent", "type": "biological", "certainty": "disputed", "tradition": "俄耳甫斯教传统" } },
+                // Non-kin directed associations (师徒, 神祇与信徒)
+                { "resource": "relationship", "action": "add", "payload": { "fromPersonId": { "ref": "silenus" }, "toPersonId": { "ref": "dionysus" }, "category": "association", "type": "custom", "relationTypeId": rt_mentor, "certainty": "legendary", "tradition": "古希腊狄俄尼索斯神话" } },
+                { "resource": "relationship", "action": "add", "payload": { "fromPersonId": { "ref": "dionysus" }, "toPersonId": { "ref": "maenads" }, "category": "association", "type": "custom", "relationTypeId": rt_worship } },
+                // Multi-edge same pair (Dionysus & Pentheus: biological/kinship + 宿敌)
+                { "resource": "relationship", "action": "add", "payload": { "fromPersonId": { "ref": "dionysus" }, "toPersonId": { "ref": "pentheus" }, "category": "association", "type": "custom", "relationTypeId": rt_rival, "tradition": "欧里庇得斯《酒神的伴侣》" } },
+                // Self-loop (化身: Dionysus -> Dionysus) + kinship cycle (Dionysus -> Cronus)
+                { "resource": "relationship", "action": "add", "payload": { "fromPersonId": { "ref": "dionysus" }, "toPersonId": { "ref": "dionysus" }, "category": "association", "type": "custom", "relationTypeId": rt_avatar } },
+                { "resource": "relationship", "action": "add", "payload": { "fromPersonId": { "ref": "dionysus" }, "toPersonId": { "ref": "cronus" }, "category": "parent", "type": "guardian", "certainty": "legendary" } }
+            ]
+        });
+
+        let plan = service
+            .plan_person_relationship_batch("project-myth", &batch_input)
+            .expect("plan mythology batch");
+        assert!(plan.high_risk);
+        let applied = service
+            .apply_person_relationship_batch(&plan)
+            .expect("apply mythology batch");
+        assert_eq!(applied.records.len(), 22);
+
+        // Reject duplicate reversed symmetric association (Pentheus <-> Dionysus 宿敌).
+        let dionysus_id = plan.reference_ids["dionysus"].clone();
+        let pentheus_id = plan.reference_ids["pentheus"].clone();
+        let rev = service.data_revision().unwrap();
+        assert!(matches!(
+            service.put_record_from_cli_if_revision(
+                Resource::Relationship,
+                "rel-dup-rival",
+                "project-myth",
+                &json!({
+                    "id": "rel-dup-rival",
+                    "projectId": "project-myth",
+                    "fromPersonId": pentheus_id,
+                    "toPersonId": dionysus_id,
+                    "category": "association",
+                    "type": "custom",
+                    "relationTypeId": rt_rival,
+                    "sourceIds": [],
+                    "notes": ""
+                }),
+                rev,
+            ),
+            Err(CoreError::Validation(msg)) if msg.contains("duplicate relationship")
+        ));
+
+        // Allow another distinct custom association between the same pair (e.g. 师徒).
+        service
+            .put_record_from_cli_if_revision(
+                Resource::Relationship,
+                "rel-second-edge",
+                "project-myth",
+                &json!({
+                    "id": "rel-second-edge",
+                    "projectId": "project-myth",
+                    "fromPersonId": dionysus_id,
+                    "toPersonId": pentheus_id,
+                    "category": "association",
+                    "type": "custom",
+                    "relationTypeId": rt_mentor,
+                    "sourceIds": [],
+                    "notes": ""
+                }),
+                rev,
+            )
+            .expect("distinct custom relationTypeId on same pair succeeds");
+
+        // GEDCOM export preview & result report skipped custom/association relationships accurately.
+        let preview = service
+            .preview_project_gedcom_export("project-myth")
+            .expect("preview gedcom");
+        assert_eq!(preview.people, 9);
+        assert_eq!(preview.relationships, 8); // 8 built-in parent/partner relationships
+        assert_eq!(preview.skipped_custom_relationships, 6); // 1 custom parent + 5 associations
+        assert_eq!(preview.skipped_relation_types, 6);
+        assert!(preview
+            .warnings
+            .iter()
+            .any(|w| w.contains("6 条自定义或关联关系")));
+
+        let ged_path = directory.path().join("dionysus.ged");
+        let exported = service
+            .export_project_gedcom("project-myth", &ged_path)
+            .expect("export gedcom");
+        assert_eq!(exported, preview);
+    }
+
+    #[test]
+    fn preview_and_save_as_copy_archive_remap_all_ids_and_preserve_original() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let mut service = ApplicationService::open(directory.path().join("branchloom.sqlite3"))
+            .expect("open service");
+        let project = service
+            .create_project_with_id(
+                "project-alpha".to_owned(),
+                NewProject {
+                    name: "林氏宗谱".to_owned(),
+                    description: "测试项目".to_owned(),
+                },
+            )
+            .expect("create project");
+        let preset = service
+            .import_relation_type_preset(&project.id, "myth-literature")
+            .expect("import preset");
+        let mentor_id = preset
+            .created
+            .iter()
+            .find(|rt| rt.name == "师徒")
+            .expect("mentor type")
+            .id
+            .clone();
+
+        let batch = service
+            .plan_person_relationship_batch(
+                &project.id,
+                &json!({
+                    "actions": [
+                        {
+                            "resource": "person",
+                            "action": "create",
+                            "ref": "p1",
+                            "payload": { "names": [{ "value": "林海", "type": "personal", "primary": true }], "status": "living", "notes": "" }
+                        },
+                        {
+                            "resource": "person",
+                            "action": "create",
+                            "ref": "p2",
+                            "payload": { "names": [{ "value": "林晨", "type": "personal", "primary": true }], "status": "living", "notes": "" }
+                        },
+                        {
+                            "resource": "relationship",
+                            "action": "add",
+                            "payload": {
+                                "category": "association",
+                                "type": "custom",
+                                "relationTypeId": mentor_id,
+                                "fromPersonId": { "ref": "p1" },
+                                "toPersonId": { "ref": "p2" },
+                                "sourceIds": [],
+                                "notes": ""
+                            }
+                        }
+                    ]
+                }),
+            )
+            .expect("plan batch");
+        service
+            .apply_person_relationship_batch(&batch)
+            .expect("apply batch");
+
+        let archive_path = directory.path().join("export.blp");
+        service
+            .export_project_archive(&project.id, &archive_path)
+            .expect("export archive");
+        let upper_archive_path = directory.path().join("export-upper.BLP");
+        fs::copy(&archive_path, &upper_archive_path).expect("copy to uppercase .BLP");
+
+        // Preview in same database detects existing project conflict and accurate counts (case-insensitive .BLP).
+        let preview = service
+            .preview_project_archive(&upper_archive_path)
+            .expect("preview existing conflict");
+        assert_eq!(preview.project_id, "project-alpha");
+        assert_eq!(preview.project_name, "林氏宗谱");
+        assert_eq!(preview.format_version, "1.2.0");
+        assert_eq!(preview.people, 2);
+        assert_eq!(preview.relationships, 1);
+        assert_eq!(preview.relation_types, preset.created.len());
+        let existing = preview.existing_project.expect("existing project summary");
+        assert_eq!(existing.id, "project-alpha");
+        assert_eq!(existing.name, "林氏宗谱");
+
+        // Reject invalid extension & corrupted archive cleanly.
+        let wrong_ext = directory.path().join("notes.txt");
+        fs::write(&wrong_ext, b"not blp").unwrap();
+        assert!(service.preview_project_archive(&wrong_ext).is_err());
+        let corrupt_blp = directory.path().join("broken.blp");
+        fs::write(&corrupt_blp, b"corrupt zip bytes").unwrap();
+        assert!(service.preview_project_archive(&corrupt_blp).is_err());
+
+        // Save as new copy allocates fresh UUIDs across every collection without disturbing original.
+        let copy = service
+            .import_project_archive_as_copy(&archive_path, Some("林氏宗谱（另存）"))
+            .expect("import as copy");
+        assert_ne!(copy.id, project.id);
+        assert_eq!(copy.name, "林氏宗谱（另存）");
+        assert_eq!(service.list_projects().unwrap().len(), 2);
+
+        let orig_people = service.list_records(Resource::Person, &project.id).unwrap();
+        let copy_people = service.list_records(Resource::Person, &copy.id).unwrap();
+        assert_eq!(orig_people.len(), 2);
+        assert_eq!(copy_people.len(), 2);
+        for p in &copy_people {
+            let id = p["id"].as_str().unwrap();
+            assert!(!orig_people.iter().any(|op| op["id"].as_str() == Some(id)));
+        }
+
+        let copy_rels = service
+            .list_records(Resource::Relationship, &copy.id)
+            .unwrap();
+        assert_eq!(copy_rels.len(), 1);
+        let copy_rel = &copy_rels[0];
+        let copy_rts = service.list_relation_types(&copy.id).unwrap();
+        assert_eq!(copy_rts.len(), preset.created.len());
+        let copy_rt_id = copy_rel["relationTypeId"].as_str().unwrap();
+        assert_ne!(copy_rt_id, mentor_id);
+        assert!(copy_rts.iter().any(|rt| rt.id == copy_rt_id));
+
+        // Preview in a clean database has existing_project == None.
+        let clean_dir = tempfile::tempdir().expect("clean dir");
+        let clean_service = ApplicationService::open(clean_dir.path().join("branchloom.sqlite3"))
+            .expect("open clean");
+        let clean_preview = clean_service
+            .preview_project_archive(&archive_path)
+            .expect("preview in clean db");
+        assert!(clean_preview.existing_project.is_none());
+    }
+
+    #[test]
+    fn desktop_project_display_style_validates_and_roundtrips_through_blp_archive() {
+        let directory = tempdir().expect("temporary directory");
+        let mut service = ApplicationService::open(directory.path().join("branchloom.sqlite3"))
+            .expect("open service");
+        let created = service
+            .create_project_with_id(
+                "project-style".to_owned(),
+                NewProject {
+                    name: "视觉风格家谱".to_owned(),
+                    description: String::new(),
+                },
+            )
+            .expect("create project");
+        assert_eq!(created.display_style, None);
+
+        let rev = service.data_revision().expect("read revision");
+        assert!(matches!(
+            service.apply_desktop_mutation_if_revision(
+                "updateProject",
+                &json!(["project-style", { "displayStyle": { "theme": "retro" } }]),
+                rev,
+            ),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            service.apply_desktop_mutation_if_revision(
+                "updateProject",
+                &json!(["project-style", { "displayStyle": { "theme": "studio", "edgeRouting": "elbow" } }]),
+                rev,
+            ),
+            Err(CoreError::Validation(_))
+        ));
+
+        let mutated = service
+            .apply_desktop_mutation_if_revision(
+                "updateProject",
+                &json!([
+                    "project-style",
+                    {
+                        "displayStyle": {
+                            "theme": "obsidian",
+                            "edgeRouting": "bezier"
+                        }
+                    }
+                ]),
+                rev,
+            )
+            .expect("update displayStyle");
+        assert_eq!(
+            mutated.result["displayStyle"],
+            json!({ "theme": "obsidian", "edgeRouting": "bezier" })
+        );
+
+        let archive = directory.path().join("styled.blp");
+        service
+            .export_project_archive("project-style", &archive)
+            .expect("export styled .blp");
+
+        let copy = service
+            .import_project_archive_as_copy(&archive, Some("视觉风格副本"))
+            .expect("import as copy");
+        assert_eq!(
+            copy.display_style,
+            Some(crate::core::project::ProjectDisplayStyle {
+                theme: "obsidian".to_owned(),
+                edge_routing: Some("bezier".to_owned()),
+            })
+        );
+
+        let fresh_dir = tempdir().expect("fresh directory");
+        let mut fresh = ApplicationService::open(fresh_dir.path().join("branchloom.sqlite3"))
+            .expect("open fresh service");
+        let imported = fresh
+            .import_project_archive(&archive, false)
+            .expect("import styled .blp");
+        assert_eq!(imported.display_style, copy.display_style);
     }
 }

@@ -76,16 +76,58 @@ pub struct Scope {
     pub start_generation: i32,
     pub partners: bool,
     pub parent_types: Vec<String>,
+    #[serde(default)]
+    pub association_mode: AssociationMode,
+    #[serde(default)]
+    pub custom_relation_type_ids: Vec<String>,
     pub exclude: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ScopeMode {
     All,
     Branch,
     Ancestors,
     Descendants,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AssociationMode {
+    #[default]
+    None,
+    WithinSelected,
+    OneHop,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ChartLayout {
+    #[default]
+    Generations,
+    Network,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum AssociationDisplay {
+    CardsOnly,
+    #[default]
+    LinesAndCards,
+    BiographiesOnly,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ColorMode {
+    #[default]
+    Grayscale,
+    Color,
+}
+
+fn default_show_edge_labels() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -105,6 +147,16 @@ pub struct Chart {
     pub tiled: bool,
     pub font_size: f32,
     pub overlap_mm: f32,
+    #[serde(default)]
+    pub layout: ChartLayout,
+    #[serde(default)]
+    pub association_display: AssociationDisplay,
+    #[serde(default)]
+    pub association_line_type_ids: Vec<String>,
+    #[serde(default)]
+    pub color_mode: ColorMode,
+    #[serde(default = "default_show_edge_labels")]
+    pub show_edge_labels: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -173,12 +225,9 @@ impl PublicationPlan {
         {
             return Err(invalid("代数至少为 1，起始世数应在正负一百万以内"));
         }
-        if self
-            .scope
-            .parent_types
-            .iter()
-            .any(|v| !["biological", "adoptive", "step", "guardian"].contains(&v.as_str()))
-        {
+        if self.scope.parent_types.iter().any(|v| {
+            !["biological", "adoptive", "step", "guardian", "custom"].contains(&v.as_str())
+        }) {
             return Err(invalid("不支持的亲子关系类型"));
         }
         for id in self
@@ -186,6 +235,8 @@ impl PublicationPlan {
             .roots
             .iter()
             .chain(&self.scope.exclude)
+            .chain(&self.scope.custom_relation_type_ids)
+            .chain(&self.chart.association_line_type_ids)
             .chain(self.cover_attachment_id.iter())
         {
             reference_id(id)?;
@@ -223,6 +274,16 @@ impl PublicationPlan {
     }
     pub fn field(&self, name: &str) -> bool {
         self.fields.iter().any(|value| value == name)
+    }
+
+    pub fn effective_association_display(&self) -> AssociationDisplay {
+        if self.format == Format::Chart
+            && self.chart.association_display == AssociationDisplay::BiographiesOnly
+        {
+            AssociationDisplay::CardsOnly
+        } else {
+            self.chart.association_display
+        }
     }
 }
 

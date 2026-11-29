@@ -567,6 +567,58 @@ describe('application shell', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true])('keeps relation types inside the shared project management shell (mobile=%s)', async (mobile) => {
+    if (mobile) useMobileViewport()
+    const repository = makeRepository()
+    const { wrapper, router } = await mountShell('/project/project-demo-family/manage/overview', repository)
+
+    const overviewCard = wrapper.get('a[aria-label="关系类型管理"]')
+    expect(overviewCard.attributes('href')).toBe('/project/project-demo-family/manage/relation-types')
+    await overviewCard.trigger('click')
+    await vi.waitFor(() => expect(router.currentRoute.value.name).toBe('project-relation-types'))
+    await flushPromises()
+
+    expect(wrapper.get('.project-layout__main--management')).toBeTruthy()
+    expect(wrapper.get('#relation-types-title').text()).toBe('关系类型管理')
+    expect(document.title).toBe('关系类型 · 有谱')
+
+    const tabs = wrapper.get('nav[aria-label="项目管理二级导航"]')
+    expect(tabs.get('a[aria-current="page"]').text()).toBe('关系类型')
+
+    const topbar = wrapper.get('.app-topbar')
+    expect(topbar.get('a[aria-label="返回项目管理"]').attributes('href'))
+      .toBe('/project/project-demo-family/manage/overview')
+    expect(topbar.get('button[name="刷新资料"]')).toBeTruthy()
+    expect(topbar.get('button[name="导入预设"]')).toBeTruthy()
+    expect(topbar.get('button[name="新建关系类型"]')).toBeTruthy()
+
+    await topbar.get('button[name="导入预设"]').trigger('click')
+    await flushPromises()
+    expect(new DOMWrapper(document.body).get('[role="dialog"]').text()).toContain('导入预设词表')
+    await new DOMWrapper(document.body).get('[role="dialog"]').trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+
+    await topbar.get('button[name="新建关系类型"]').trigger('click')
+    await flushPromises()
+    expect(new DOMWrapper(document.body).get('[role="dialog"]').text()).toContain('新建关系类型')
+    await new DOMWrapper(document.body).get('[role="dialog"]').trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+
+    if (mobile) {
+      await wrapper.get('button[aria-label="打开菜单"]').trigger('click')
+      await flushPromises()
+      expect(mobileMenu().get('a[aria-label="项目管理"]').classes()).toContain('app-sidebar__link--active')
+      await mobileMenu().trigger('keydown', { key: 'Escape' })
+      await flushPromises()
+    } else {
+      expect(wrapper.get('.app-sidebar a[aria-label="项目管理"]').classes()).toContain('app-sidebar__link--active')
+    }
+
+    await topbar.get('a[aria-label="返回项目管理"]').trigger('click')
+    await vi.waitFor(() => expect(router.currentRoute.value.name).toBe('project-overview'))
+    wrapper.unmount()
+  })
+
   it('keeps the project shell visible throughout project creation tasks', async () => {
     const repository = makeRepository()
     const [project] = await repository.listProjects()
@@ -615,6 +667,7 @@ describe('application shell', () => {
       ['/project/project-demo-family/manage/new', 'project-overview', '返回项目管理'],
       ['/project/project-demo-family/manage/exchange', 'project-overview', '返回项目管理'],
       ['/project/project-demo-family/manage/publication', 'project-overview', '返回项目管理'],
+      ['/project/project-demo-family/manage/relation-types', 'project-overview', '返回项目管理'],
       ['/project/project-demo-family/manage/history', 'project-overview', '返回项目管理'],
       ['/project/project-demo-family/manage/checks', 'project-overview', '返回项目管理'],
       ['/project/project-demo-family/manage/settings', 'project-overview', '返回项目管理'],
@@ -794,5 +847,42 @@ describe('application shell', () => {
     expect(wrapper.find('.app-topbar [role="alert"]').exists()).toBe(false)
 
     wrapper.unmount()
+  })
+
+  it('binds documentElement.dataset.appTheme reactively to the open project displayStyle and resets to atelier on close or unmount', async () => {
+    const repository = makeRepository()
+    const [project] = await repository.listProjects()
+    const { wrapper, router, session } = await mountShell(`/project/${project!.id}/people`, repository)
+
+    expect(document.documentElement.dataset.appTheme).toBe('atelier')
+    expect(wrapper.find('.app-sidebar').exists()).toBe(true)
+    expect(wrapper.find('.app-topbar').exists()).toBe(true)
+
+    const studioProject = await repository.updateProject(project!.id, {
+      displayStyle: { theme: 'studio', edgeRouting: 'bezier' },
+    })
+    session.openProject(studioProject, repository.getHistoryState())
+    expect(document.documentElement.dataset.appTheme).toBe('studio')
+    expect(wrapper.find('.app-sidebar').exists()).toBe(true)
+    expect(wrapper.find('.app-topbar').exists()).toBe(true)
+
+    const obsidianProject = await repository.updateProject(project!.id, {
+      displayStyle: { theme: 'obsidian', edgeRouting: 'orthogonal' },
+    })
+    session.openProject(obsidianProject, repository.getHistoryState())
+    expect(document.documentElement.dataset.appTheme).toBe('obsidian')
+    expect(wrapper.find('.app-sidebar').exists()).toBe(true)
+    expect(wrapper.find('.app-topbar').exists()).toBe(true)
+
+    await router.push('/github-import')
+    await flushPromises()
+    expect(document.documentElement.dataset.appTheme).toBe('atelier')
+
+    await router.push(`/project/${project!.id}/people`)
+    await flushPromises()
+    expect(document.documentElement.dataset.appTheme).toBe('obsidian')
+
+    wrapper.unmount()
+    expect(document.documentElement.dataset.appTheme).toBe('atelier')
   })
 })

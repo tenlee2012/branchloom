@@ -1,9 +1,7 @@
-pub(crate) fn locale_from_environment(
-    mut read: impl FnMut(&str) -> Option<String>,
-) -> Option<String> {
+pub(crate) fn locale_from_environment(read: impl FnMut(&str) -> Option<String>) -> Option<String> {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
-        .filter_map(|key| read(key))
+        .filter_map(read)
         .find(|value| !value.trim().is_empty())
 }
 

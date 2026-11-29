@@ -1,15 +1,17 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_fs::FilePath;
 use uuid::Uuid;
 
 use branchloom_core::application::{ApplicationService, GedcomImportResult, StatePayload};
 use branchloom_core::core::duplicate::DuplicateCandidate;
+use branchloom_core::core::relation_type::{PresetImportResult, RelationType, RelationTypeUsage};
 use branchloom_core::data_location::database_path as shared_database_path;
 #[cfg(desktop)]
 use branchloom_core::data_location::default_data_directory;
@@ -156,6 +158,53 @@ pub struct ManualSnapshotInput {
 #[serde(rename_all = "camelCase")]
 pub struct DuplicateCandidatesInput {
     pub project_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelationTypesListInput {
+    pub project_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveRelationTypeInput {
+    pub relation_type: RelationType,
+    pub expected_revision: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelationTypeTargetInput {
+    pub project_id: String,
+    pub relation_type_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportRelationTypePresetInput {
+    pub project_id: String,
+    pub preset_key: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectArchivePathInput {
+    pub path: FilePath,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectArchiveCopyInput {
+    pub path: FilePath,
+    #[serde(default)]
+    pub new_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DismissOpenArchiveInput {
+    pub path: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -465,6 +514,56 @@ pub fn list_duplicate_candidates(
 }
 
 #[tauri::command]
+pub fn list_relation_types(
+    state: State<'_, DesktopProjectSession>,
+    input: RelationTypesListInput,
+) -> Result<Vec<RelationType>, String> {
+    lock_session(&state)?
+        .list_relation_types(&input.project_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn save_relation_type(
+    state: State<'_, DesktopProjectSession>,
+    input: SaveRelationTypeInput,
+) -> Result<RelationType, String> {
+    lock_session(&state)?
+        .save_relation_type(input.relation_type, input.expected_revision)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn delete_relation_type(
+    state: State<'_, DesktopProjectSession>,
+    input: RelationTypeTargetInput,
+) -> Result<(), String> {
+    lock_session(&state)?
+        .delete_relation_type(&input.project_id, &input.relation_type_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn get_relation_type_usage(
+    state: State<'_, DesktopProjectSession>,
+    input: RelationTypeTargetInput,
+) -> Result<RelationTypeUsage, String> {
+    lock_session(&state)?
+        .get_relation_type_usage(&input.project_id, &input.relation_type_id)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn import_relation_type_preset(
+    state: State<'_, DesktopProjectSession>,
+    input: ImportRelationTypePresetInput,
+) -> Result<PresetImportResult, String> {
+    lock_session(&state)?
+        .import_relation_type_preset(&input.project_id, &input.preset_key)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub fn synchronize_normalized_state(
     state: State<'_, DesktopProjectSession>,
     input: ReplaceStateInput,
@@ -601,12 +700,46 @@ pub async fn save_publication_pdf(
 }
 
 #[tauri::command]
+pub fn take_pending_open_archives(
+    app: AppHandle,
+) -> Result<Vec<crate::open_archive::OpenArchiveRequest>, String> {
+    Ok(crate::open_archive::take_all_pending(&app))
+}
+
+#[tauri::command]
+pub fn dismiss_open_archive(app: AppHandle, input: DismissOpenArchiveInput) -> Result<(), String> {
+    crate::open_archive::cleanup_staged_open_archive(&app, Path::new(&input.path));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn preview_project_archive(
+    app: AppHandle,
+    input: ProjectArchivePathInput,
+) -> Result<branchloom_core::application::ProjectArchivePreview, String> {
+    crate::exchange_files::run(app, move |app| {
+        crate::exchange_files::import(app, input.path, "blp", |path| {
+            let session = app.state::<DesktopProjectSession>();
+            let service = lock_session(&session)?;
+            service
+                .preview_project_archive(path)
+                .map_err(|error| format!("无法读取 Branchloom 项目包：{error}"))
+        })
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn import_project_archive(
     app: AppHandle,
     input: ProjectArchiveInput,
 ) -> Result<ProjectArchiveImportResult, String> {
+    let cleanup_path = match &input.path {
+        FilePath::Path(path) => Some(path.clone()),
+        FilePath::Url(_) => None,
+    };
     crate::exchange_files::run(app, move |app| {
-        crate::exchange_files::import(app, input.path, "blp", |path| {
+        let imported = crate::exchange_files::import(app, input.path, "blp", |path| {
             let session = app.state::<DesktopProjectSession>();
             let mut service = lock_session(&session)?;
             let imported = service
@@ -621,7 +754,45 @@ pub async fn import_project_archive(
                 project_id: imported.id,
                 state,
             })
-        })
+        })?;
+        if let Some(path) = cleanup_path {
+            crate::open_archive::cleanup_staged_open_archive(app, &path);
+        }
+        Ok(imported)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn import_project_archive_as_copy(
+    app: AppHandle,
+    input: ProjectArchiveCopyInput,
+) -> Result<ProjectArchiveImportResult, String> {
+    let cleanup_path = match &input.path {
+        FilePath::Path(path) => Some(path.clone()),
+        FilePath::Url(_) => None,
+    };
+    crate::exchange_files::run(app, move |app| {
+        let imported = crate::exchange_files::import(app, input.path, "blp", |path| {
+            let session = app.state::<DesktopProjectSession>();
+            let mut service = lock_session(&session)?;
+            let imported = service
+                .import_project_archive_as_copy(path, input.new_name.as_deref())
+                .map_err(|error| format!("无法另存 Branchloom 项目包：{error}"))?;
+            let state = service
+                .load_state()
+                .map_err(|error| format!("无法读取导入后的本地资料：{error}"))?
+                .map(NormalizedStatePayload::from)
+                .ok_or_else(|| "导入后未找到项目资料".to_owned())?;
+            Ok(ProjectArchiveImportResult {
+                project_id: imported.id,
+                state,
+            })
+        })?;
+        if let Some(path) = cleanup_path {
+            crate::open_archive::cleanup_staged_open_archive(app, &path);
+        }
+        Ok(imported)
     })
     .await
 }

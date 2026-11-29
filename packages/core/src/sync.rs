@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::application::ApplicationService;
 use crate::core::error::{CoreError, CoreResult};
 use crate::core::project::ProjectRecord;
+use crate::core::relation_type::normalize_relation_type_name;
 use crate::project_format::ProjectTree;
 
 const DEFAULT_GITHUB_API: &str = "https://api.github.com";
@@ -752,6 +753,23 @@ pub fn merge_project_trees_with_resolutions(
             conflicts,
         });
     }
+
+    check_post_merge_relation_type_integrity(
+        base,
+        ours,
+        theirs,
+        &mut merged_files,
+        &resolution_map,
+        &mut used_resolutions,
+        &mut conflicts,
+    )?;
+
+    if !conflicts.is_empty() {
+        return Ok(MergeResult {
+            tree: None,
+            conflicts,
+        });
+    }
     if used_resolutions.len() != resolution_map.len() {
         let unused = resolution_map
             .keys()
@@ -951,6 +969,269 @@ fn bytes_for_conflict(value: Option<&Vec<u8>>) -> Option<Value> {
 
 fn escape_pointer(value: &str) -> String {
     value.replace('~', "~0").replace('/', "~1")
+}
+
+fn check_post_merge_relation_type_integrity(
+    base: Option<&ProjectTree>,
+    ours: Option<&ProjectTree>,
+    theirs: Option<&ProjectTree>,
+    merged_files: &mut BTreeMap<String, Vec<u8>>,
+    resolutions: &BTreeMap<(String, String), ResolutionChoice>,
+    used_resolutions: &mut BTreeSet<(String, String)>,
+    conflicts: &mut Vec<SyncConflict>,
+) -> CoreResult<()> {
+    // 1. Check duplicate normalized names for the same topology across distinct RelationType IDs.
+    let mut by_topology_and_name: BTreeMap<(String, String), Vec<(String, Value)>> =
+        BTreeMap::new();
+    for (path, bytes) in merged_files.iter() {
+        if !path.starts_with("data/relation-types/") || !path.ends_with(".jsonld") {
+            continue;
+        }
+        let value: Value = serde_json::from_slice(bytes)?;
+        let Some(topology) = value.get("topology").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(name) = value.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        by_topology_and_name
+            .entry((topology.to_owned(), normalize_relation_type_name(name)))
+            .or_default()
+            .push((path.clone(), value));
+    }
+
+    let mut paths_to_remove = Vec::new();
+    let mut paths_to_insert = Vec::new();
+    for ((_topology, _normalized), entries) in by_topology_and_name {
+        if entries.len() <= 1 {
+            continue;
+        }
+        // Order deterministically: prefer entry present in `ours` as left if applicable.
+        let mut ours_entries = Vec::new();
+        let mut theirs_entries = Vec::new();
+        for entry in entries {
+            let in_ours = ours.is_some_and(|tree| tree.files().contains_key(&entry.0));
+            let in_theirs = theirs.is_some_and(|tree| tree.files().contains_key(&entry.0));
+            if in_ours && !in_theirs {
+                ours_entries.push(entry);
+            } else {
+                theirs_entries.push(entry);
+            }
+        }
+        let all: Vec<(String, Value)> = ours_entries.into_iter().chain(theirs_entries).collect();
+        let primary = &all[0];
+        for duplicate in &all[1..] {
+            let conflict_path = duplicate.0.clone();
+            let field = "integrity:duplicateRelationTypeName";
+            if let Some(choice) =
+                resolution_choice(resolutions, used_resolutions, &conflict_path, field)
+            {
+                match choice {
+                    ResolutionChoice::Ours => {
+                        paths_to_remove.push(duplicate.0.clone());
+                    }
+                    ResolutionChoice::Theirs => {
+                        paths_to_remove.push(primary.0.clone());
+                    }
+                    ResolutionChoice::Base => {
+                        for (candidate_path, _) in [primary, duplicate] {
+                            match base.and_then(|tree| tree.files().get(candidate_path)) {
+                                Some(base_bytes) => {
+                                    paths_to_insert
+                                        .push((candidate_path.clone(), base_bytes.clone()));
+                                }
+                                None => {
+                                    paths_to_remove.push(candidate_path.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                conflicts.push(SyncConflict {
+                    path: conflict_path,
+                    field: field.to_owned(),
+                    base: base
+                        .and_then(|tree| tree.files().get(&duplicate.0))
+                        .and_then(|bytes| serde_json::from_slice(bytes).ok()),
+                    ours: Some(primary.1.clone()),
+                    theirs: Some(duplicate.1.clone()),
+                });
+            }
+        }
+    }
+    for path in paths_to_remove {
+        merged_files.remove(&path);
+    }
+    for (path, bytes) in paths_to_insert {
+        merged_files.insert(path, bytes);
+    }
+
+    // 2. Check dangling or topology-mismatched RelationType references in merged relationships
+    //    (e.g., one side deleted a RelationType while the other side added a Relationship referencing it).
+    let mut active_relation_types: BTreeMap<String, (String, Value)> = BTreeMap::new();
+    for (path, bytes) in merged_files.iter() {
+        if !path.starts_with("data/relation-types/") || !path.ends_with(".jsonld") {
+            continue;
+        }
+        let value: Value = serde_json::from_slice(bytes)?;
+        if let Some(id) = value.get("id").and_then(Value::as_str) {
+            active_relation_types.insert(id.to_owned(), (path.clone(), value));
+        }
+    }
+
+    let find_rt_file = |tree: Option<&ProjectTree>, rt_id: &str| -> Option<(String, Vec<u8>)> {
+        let tree = tree?;
+        for (path, bytes) in tree.files() {
+            if !path.starts_with("data/relation-types/") || !path.ends_with(".jsonld") {
+                continue;
+            }
+            if let Ok(value) = serde_json::from_slice::<Value>(bytes) {
+                if value.get("id").and_then(Value::as_str) == Some(rt_id) {
+                    return Some((path.clone(), bytes.clone()));
+                }
+            }
+        }
+        None
+    };
+
+    let mut rel_removals = Vec::new();
+    let mut rt_restores = Vec::new();
+    for (rel_path, bytes) in merged_files.iter() {
+        if !rel_path.starts_with("data/relationships/") || !rel_path.ends_with(".jsonld") {
+            continue;
+        }
+        let rel: Value = serde_json::from_slice(bytes)?;
+        if rel.get("type").and_then(Value::as_str) != Some("custom") {
+            continue;
+        }
+        let Some(rt_id) = rel.get("relationTypeId").and_then(Value::as_str) else {
+            continue;
+        };
+        let category = rel
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+
+        match active_relation_types.get(rt_id) {
+            None => {
+                let field = "integrity:missingRelationType";
+                let rel_in_ours = ours.is_some_and(|tree| tree.files().contains_key(rel_path));
+                let rel_in_theirs = theirs.is_some_and(|tree| tree.files().contains_key(rel_path));
+                let base_rt = find_rt_file(base, rt_id);
+                let our_rt = find_rt_file(ours, rt_id);
+                let their_rt = find_rt_file(theirs, rt_id);
+                if let Some(choice) =
+                    resolution_choice(resolutions, used_resolutions, rel_path, field)
+                {
+                    match choice {
+                        ResolutionChoice::Ours => {
+                            if rel_in_ours {
+                                if let Some((rt_path, rt_bytes)) = our_rt.or(base_rt) {
+                                    rt_restores.push((rt_path, rt_bytes));
+                                }
+                            } else {
+                                rel_removals.push(rel_path.clone());
+                            }
+                        }
+                        ResolutionChoice::Theirs => {
+                            if rel_in_theirs {
+                                if let Some((rt_path, rt_bytes)) = their_rt.or(base_rt) {
+                                    rt_restores.push((rt_path, rt_bytes));
+                                }
+                            } else {
+                                rel_removals.push(rel_path.clone());
+                            }
+                        }
+                        ResolutionChoice::Base => {
+                            if let Some((rt_path, rt_bytes)) = base_rt {
+                                rt_restores.push((rt_path, rt_bytes));
+                            }
+                            if !base.is_some_and(|tree| tree.files().contains_key(rel_path)) {
+                                rel_removals.push(rel_path.clone());
+                            }
+                        }
+                    }
+                } else {
+                    conflicts.push(SyncConflict {
+                        path: rel_path.clone(),
+                        field: field.to_owned(),
+                        base: base_rt
+                            .as_ref()
+                            .and_then(|(_, b)| serde_json::from_slice(b).ok()),
+                        ours: if rel_in_ours { Some(rel.clone()) } else { None },
+                        theirs: if rel_in_theirs {
+                            Some(rel.clone())
+                        } else {
+                            None
+                        },
+                    });
+                }
+            }
+            Some((rt_path, rt_val))
+                if rt_val.get("topology").and_then(Value::as_str) != Some(category) =>
+            {
+                let field = "integrity:relationTypeTopologyMismatch";
+                if let Some(choice) =
+                    resolution_choice(resolutions, used_resolutions, rel_path, field)
+                {
+                    match choice {
+                        ResolutionChoice::Ours => {
+                            if let Some(our_bytes) = ours.and_then(|t| t.files().get(rt_path)) {
+                                rt_restores.push((rt_path.clone(), our_bytes.clone()));
+                            }
+                            if !ours.is_some_and(|t| t.files().contains_key(rel_path)) {
+                                rel_removals.push(rel_path.clone());
+                            }
+                        }
+                        ResolutionChoice::Theirs => {
+                            if let Some(their_bytes) = theirs.and_then(|t| t.files().get(rt_path)) {
+                                rt_restores.push((rt_path.clone(), their_bytes.clone()));
+                            }
+                            if !theirs.is_some_and(|t| t.files().contains_key(rel_path)) {
+                                rel_removals.push(rel_path.clone());
+                            }
+                        }
+                        ResolutionChoice::Base => {
+                            if let Some(base_bytes) = base.and_then(|t| t.files().get(rt_path)) {
+                                rt_restores.push((rt_path.clone(), base_bytes.clone()));
+                            }
+                            if !base.is_some_and(|t| t.files().contains_key(rel_path)) {
+                                rel_removals.push(rel_path.clone());
+                            }
+                        }
+                    }
+                } else {
+                    conflicts.push(SyncConflict {
+                        path: rel_path.clone(),
+                        field: field.to_owned(),
+                        base: base
+                            .and_then(|t| t.files().get(rt_path))
+                            .and_then(|b| serde_json::from_slice(b).ok()),
+                        ours: ours
+                            .and_then(|t| {
+                                t.files().get(rel_path).or_else(|| t.files().get(rt_path))
+                            })
+                            .and_then(|b| serde_json::from_slice(b).ok()),
+                        theirs: theirs
+                            .and_then(|t| {
+                                t.files().get(rel_path).or_else(|| t.files().get(rt_path))
+                            })
+                            .and_then(|b| serde_json::from_slice(b).ok()),
+                    });
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    for path in rel_removals {
+        merged_files.remove(&path);
+    }
+    for (path, bytes) in rt_restores {
+        merged_files.insert(path, bytes);
+    }
+
+    Ok(())
 }
 
 pub struct GithubRemote {
@@ -2598,6 +2879,7 @@ mod tests {
                 crate::core::project::ProjectPatch {
                     name: "Local".to_owned(),
                     description: "local change".to_owned(),
+                    display_style: None,
                 },
             )
             .expect("change local project");
@@ -2663,6 +2945,7 @@ mod tests {
                 crate::core::project::ProjectPatch {
                     name: "Local".to_owned(),
                     description: "local change".to_owned(),
+                    display_style: None,
                 },
             )
             .expect("change local project");
@@ -2682,6 +2965,7 @@ mod tests {
                 crate::core::project::ProjectPatch {
                     name: "Concurrent".to_owned(),
                     description: String::new(),
+                    display_style: None,
                 },
             )
             .expect("change local revision");
@@ -2824,5 +3108,376 @@ mod tests {
         let mut files = tree.clone().into_files();
         files.remove("data/people/pe/person-test.jsonld");
         ProjectTree::rebuild_manifest(files).expect("rebuild without person")
+    }
+
+    fn relation_type_json(id: &str, topology: &str, name: &str, desc: &str, sort: i32) -> Value {
+        json!({
+            "@context": "https://branchloom.app/context/v1",
+            "@id": format!("urn:uuid:{id}"),
+            "@type": "RelationType",
+            "id": id,
+            "projectId": "project-test",
+            "topology": topology,
+            "name": name,
+            "direction": if topology == "parent" { "directed" } else { "symmetric" },
+            "fromRole": if topology == "parent" { "长辈" } else { "" },
+            "toRole": if topology == "parent" { "晚辈" } else { "" },
+            "lineStyle": "long_dashed",
+            "colorToken": "blue",
+            "description": desc,
+            "sortOrder": sort,
+            "createdAt": "2026-11-23T15:00:00.000Z",
+            "updatedAt": "2026-11-23T15:00:00.000Z"
+        })
+    }
+
+    #[test]
+    fn merges_different_fields_of_same_relation_type() {
+        let rt_path = "data/relation-types/rt/rt-1.jsonld";
+        let make_tree = |desc: &str, sort: i32| {
+            let mut files = base_files();
+            files.insert(
+                rt_path.to_owned(),
+                serde_json::to_vec_pretty(&relation_type_json(
+                    "rt-1",
+                    "association",
+                    "宿敌",
+                    desc,
+                    sort,
+                ))
+                .unwrap(),
+            );
+            ProjectTree::rebuild_manifest(files).unwrap()
+        };
+        let base = make_tree("初始说明", 10);
+        let ours = make_tree("本地更新说明", 10);
+        let theirs = make_tree("初始说明", 42);
+
+        let merged = merge_project_trees(Some(&base), Some(&ours), Some(&theirs)).expect("merge");
+        assert!(merged.conflicts.is_empty());
+        let tree = merged.tree.expect("merged tree");
+        let rt: Value = serde_json::from_slice(tree.files().get(rt_path).unwrap()).unwrap();
+        assert_eq!(rt["description"], "本地更新说明");
+        assert_eq!(rt["sortOrder"], 42);
+    }
+
+    #[test]
+    fn detects_duplicate_normalized_relation_type_name_conflict_and_allows_resolution() {
+        let base = ProjectTree::rebuild_manifest(base_files()).unwrap();
+        let mut ours_files = base_files();
+        ours_files.insert(
+            "data/relation-types/aa/aa-ours.jsonld".to_owned(),
+            serde_json::to_vec_pretty(&relation_type_json(
+                "aa-ours",
+                "association",
+                "宿敌",
+                "本地版",
+                10,
+            ))
+            .unwrap(),
+        );
+        let ours = ProjectTree::rebuild_manifest(ours_files).unwrap();
+
+        let mut theirs_files = base_files();
+        theirs_files.insert(
+            "data/relation-types/bb/bb-theirs.jsonld".to_owned(),
+            serde_json::to_vec_pretty(&relation_type_json(
+                "bb-theirs",
+                "association",
+                " 宿 敌 ",
+                "远端版",
+                20,
+            ))
+            .unwrap(),
+        );
+        let theirs = ProjectTree::rebuild_manifest(theirs_files).unwrap();
+
+        let conflicted =
+            merge_project_trees(Some(&base), Some(&ours), Some(&theirs)).expect("merge");
+        assert!(conflicted.tree.is_none());
+        assert_eq!(conflicted.conflicts.len(), 1);
+        assert_eq!(
+            conflicted.conflicts[0].field,
+            "integrity:duplicateRelationTypeName"
+        );
+
+        let resolved = merge_project_trees_with_resolutions(
+            Some(&base),
+            Some(&ours),
+            Some(&theirs),
+            &[ConflictResolution {
+                path: conflicted.conflicts[0].path.clone(),
+                field: conflicted.conflicts[0].field.clone(),
+                choice: ResolutionChoice::Ours,
+            }],
+        )
+        .expect("resolve duplicate name");
+        assert!(resolved.conflicts.is_empty());
+        let tree = resolved.tree.expect("resolved tree");
+        assert!(tree
+            .files()
+            .contains_key("data/relation-types/aa/aa-ours.jsonld"));
+        assert!(!tree
+            .files()
+            .contains_key("data/relation-types/bb/bb-theirs.jsonld"));
+    }
+
+    #[test]
+    fn detects_deleted_relation_type_vs_added_relationship_conflict_and_blocks_push() {
+        let rt_path = "data/relation-types/rt/rt-rival.jsonld";
+        let rel_path = "data/relationships/re/rel-rival.jsonld";
+        let mut base_f = base_files();
+        base_f.insert(
+            rt_path.to_owned(),
+            serde_json::to_vec_pretty(&relation_type_json(
+                "rt-rival",
+                "association",
+                "宿敌",
+                "",
+                10,
+            ))
+            .unwrap(),
+        );
+        let base = ProjectTree::rebuild_manifest(base_f.clone()).unwrap();
+
+        // Ours deletes the RelationType.
+        let mut ours_f = base_f.clone();
+        ours_f.remove(rt_path);
+        let ours = ProjectTree::rebuild_manifest(ours_f).unwrap();
+
+        // Theirs keeps the RelationType and adds a Relationship referencing it.
+        let mut theirs_f = base_f;
+        theirs_f.insert(
+            rel_path.to_owned(),
+            serde_json::to_vec_pretty(&json!({
+                "@context": "https://branchloom.app/context/v1",
+                "@id": "urn:uuid:rel-rival",
+                "@type": "Relationship",
+                "id": "rel-rival",
+                "projectId": "project-test",
+                "fromPersonId": "person-a",
+                "toPersonId": "person-b",
+                "category": "association",
+                "type": "custom",
+                "relationTypeId": "rt-rival",
+                "notes": "",
+                "sourceIds": []
+            }))
+            .unwrap(),
+        );
+        let theirs = ProjectTree::rebuild_manifest(theirs_f).unwrap();
+
+        let conflicted =
+            merge_project_trees(Some(&base), Some(&ours), Some(&theirs)).expect("merge");
+        assert!(conflicted.tree.is_none());
+        assert_eq!(conflicted.conflicts.len(), 1);
+        assert_eq!(conflicted.conflicts[0].path, rel_path);
+        assert_eq!(
+            conflicted.conflicts[0].field,
+            "integrity:missingRelationType"
+        );
+
+        // Resolve choosing Theirs -> restores rt_path and keeps rel_path.
+        let keep_theirs = merge_project_trees_with_resolutions(
+            Some(&base),
+            Some(&ours),
+            Some(&theirs),
+            &[ConflictResolution {
+                path: rel_path.to_owned(),
+                field: "integrity:missingRelationType".to_owned(),
+                choice: ResolutionChoice::Theirs,
+            }],
+        )
+        .expect("resolve keeping theirs");
+        assert!(keep_theirs.conflicts.is_empty());
+        let tree_theirs = keep_theirs.tree.expect("resolved tree");
+        assert!(tree_theirs.files().contains_key(rt_path));
+        assert!(tree_theirs.files().contains_key(rel_path));
+
+        // Resolve choosing Ours -> keeps deletion of rt_path and drops dangling rel_path.
+        let keep_ours = merge_project_trees_with_resolutions(
+            Some(&base),
+            Some(&ours),
+            Some(&theirs),
+            &[ConflictResolution {
+                path: rel_path.to_owned(),
+                field: "integrity:missingRelationType".to_owned(),
+                choice: ResolutionChoice::Ours,
+            }],
+        )
+        .expect("resolve keeping ours");
+        assert!(keep_ours.conflicts.is_empty());
+        let tree_ours = keep_ours.tree.expect("resolved tree");
+        assert!(!tree_ours.files().contains_key(rt_path));
+        assert!(!tree_ours.files().contains_key(rel_path));
+    }
+
+    #[test]
+    fn merges_project_display_style_fieldwise_and_reports_theme_conflicts() {
+        let make_tree = |name: &str, display_style: Option<Value>| {
+            let mut files = base_files();
+            let mut project = json!({
+                "@context": "https://branchloom.app/context/v1",
+                "@id": "urn:uuid:project-test",
+                "@type": "Project",
+                "id": "project-test",
+                "name": name,
+                "description": "",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z"
+            });
+            if let Some(style) = display_style {
+                project["displayStyle"] = style;
+            }
+            files.insert(
+                "project.jsonld".to_owned(),
+                serde_json::to_vec_pretty(&project).unwrap(),
+            );
+            ProjectTree::rebuild_manifest(files).unwrap()
+        };
+
+        // Case 1: remote adds displayStyle while local renames project -> auto-merges cleanly.
+        let base = make_tree("初始家谱", None);
+        let ours = make_tree("本地改名", None);
+        let theirs = make_tree(
+            "初始家谱",
+            Some(json!({ "theme": "studio", "edgeRouting": "bezier" })),
+        );
+        let merged = merge_project_trees(Some(&base), Some(&ours), Some(&theirs)).expect("merge");
+        assert!(merged.conflicts.is_empty());
+        let parsed = merged.tree.unwrap().parse_project_data().unwrap();
+        assert_eq!(parsed.project["name"], "本地改名");
+        assert_eq!(
+            parsed.project["displayStyle"],
+            json!({ "theme": "studio", "edgeRouting": "bezier" })
+        );
+
+        // Case 2: local changes theme, remote changes edgeRouting -> field-wise auto-merge.
+        let base = make_tree("家谱", Some(json!({ "theme": "atelier" })));
+        let ours = make_tree("家谱", Some(json!({ "theme": "obsidian" })));
+        let theirs = make_tree(
+            "家谱",
+            Some(json!({ "theme": "atelier", "edgeRouting": "orthogonal" })),
+        );
+        let merged = merge_project_trees(Some(&base), Some(&ours), Some(&theirs)).expect("merge");
+        assert!(merged.conflicts.is_empty());
+        let parsed = merged.tree.unwrap().parse_project_data().unwrap();
+        assert_eq!(
+            parsed.project["displayStyle"],
+            json!({ "theme": "obsidian", "edgeRouting": "orthogonal" })
+        );
+
+        // Case 3: conflicting theme produces a /displayStyle/theme conflict and resolves cleanly.
+        let conflicting_theirs = make_tree("家谱", Some(json!({ "theme": "studio" })));
+        let conflicted = merge_project_trees(Some(&base), Some(&ours), Some(&conflicting_theirs))
+            .expect("conflict");
+        assert_eq!(conflicted.conflicts.len(), 1);
+        assert_eq!(conflicted.conflicts[0].path, "project.jsonld");
+        assert_eq!(conflicted.conflicts[0].field, "/displayStyle/theme");
+
+        let resolved = merge_project_trees_with_resolutions(
+            Some(&base),
+            Some(&ours),
+            Some(&conflicting_theirs),
+            &[ConflictResolution {
+                path: "project.jsonld".to_owned(),
+                field: "/displayStyle/theme".to_owned(),
+                choice: ResolutionChoice::Theirs,
+            }],
+        )
+        .expect("resolve conflict");
+        assert!(resolved.conflicts.is_empty());
+        let parsed = resolved.tree.unwrap().parse_project_data().unwrap();
+        assert_eq!(parsed.project["displayStyle"], json!({ "theme": "studio" }));
+    }
+
+    #[test]
+    fn sync_service_persists_display_style_and_rejects_invalid_remote_style() {
+        let directory = tempdir().expect("temporary directory");
+        let database = directory.path().join("branchloom.sqlite3");
+        let mut application =
+            ApplicationService::open(&database).expect("open application service");
+        application
+            .create_project_with_id(
+                "project-test".to_owned(),
+                crate::core::project::NewProject {
+                    name: "Local".to_owned(),
+                    description: String::new(),
+                },
+            )
+            .expect("create project");
+        let base = application
+            .export_project_tree("project-test")
+            .expect("export base");
+        let state_directory = directory.path().join("sync");
+        let mut connection = GithubConnection {
+            owner: "alice".to_owned(),
+            repository: "family".to_owned(),
+            branch: "main".to_owned(),
+            last_synced_commit: None,
+        };
+        save_sync_baseline(
+            &state_directory,
+            &base,
+            &mut connection,
+            Some("commit-base".to_owned()),
+        )
+        .expect("save baseline");
+
+        let mut remote_files = base.clone().into_files();
+        let mut remote_project: Value =
+            serde_json::from_slice(remote_files.get("project.jsonld").unwrap()).unwrap();
+        remote_project["displayStyle"] = json!({
+            "theme": "obsidian",
+            "edgeRouting": "orthogonal"
+        });
+        remote_files.insert(
+            "project.jsonld".to_owned(),
+            serde_json::to_vec_pretty(&remote_project).unwrap(),
+        );
+        let remote_tree = ProjectTree::rebuild_manifest(remote_files.clone()).unwrap();
+        let remote = FakeRemote::new(RemoteProject {
+            commit: Some("commit-styled".to_owned()),
+            tree: Some(remote_tree),
+        });
+        let mut service = SyncService::new(
+            &mut application,
+            &remote,
+            &state_directory,
+            connection.clone(),
+        )
+        .expect("create sync service");
+        let outcome = service
+            .run("project-test", SyncMode::PullThenPush)
+            .expect("sync styled project");
+        assert_eq!(outcome.status, "upToDate");
+        drop(service);
+        assert_eq!(
+            application
+                .get_project("project-test")
+                .unwrap()
+                .display_style,
+            Some(crate::core::project::ProjectDisplayStyle {
+                theme: "obsidian".to_owned(),
+                edge_routing: Some("orthogonal".to_owned()),
+            })
+        );
+
+        remote_project["displayStyle"] = json!({ "theme": "invalid-skin" });
+        remote_files.insert(
+            "project.jsonld".to_owned(),
+            serde_json::to_vec_pretty(&remote_project).unwrap(),
+        );
+        let bad_remote_tree = ProjectTree::rebuild_manifest(remote_files).unwrap();
+        let bad_remote = FakeRemote::new(RemoteProject {
+            commit: Some("commit-bad".to_owned()),
+            tree: Some(bad_remote_tree),
+        });
+        let service = SyncService::new(&mut application, &bad_remote, &state_directory, connection)
+            .expect("create sync service");
+        assert!(matches!(
+            service.plan("project-test", SyncMode::PullOnly),
+            Err(CoreError::Validation(_))
+        ));
     }
 }

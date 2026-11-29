@@ -1,7 +1,9 @@
 use super::{
-    plan::{Chapter, Format, PublicationPlan},
+    plan::{Chapter, ColorMode, Format, PublicationPlan},
     render::Assets,
-    selection::{records, relation_label, string, Selection},
+    selection::{
+        records, relation_label, relation_sort_key, relationship_matches_plan, string, Selection,
+    },
     typography::Typography,
     Job,
 };
@@ -9,6 +11,96 @@ use crate::{core::error::CoreResult, project_format::ProjectData};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MM: f32 = 72.0 / 25.4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DashPattern {
+    #[default]
+    Solid,
+    LongDashed,
+    ShortDashed,
+    Dotted,
+    DashDot,
+}
+
+impl DashPattern {
+    pub fn from_line_style(style: &str) -> Self {
+        match style {
+            "long_dashed" => Self::LongDashed,
+            "short_dashed" => Self::ShortDashed,
+            "dotted" => Self::Dotted,
+            "dash_dot" => Self::DashDot,
+            _ => Self::Solid,
+        }
+    }
+
+    pub fn from_builtin_parent(kind: &str) -> Self {
+        match kind {
+            "adoptive" => Self::LongDashed,
+            "step" => Self::ShortDashed,
+            "guardian" => Self::Dotted,
+            _ => Self::Solid,
+        }
+    }
+
+    pub fn array(self) -> Option<Vec<f32>> {
+        match self {
+            Self::Solid => None,
+            Self::LongDashed => Some(vec![7.0, 3.0]),
+            Self::ShortDashed => Some(vec![3.0, 3.0]),
+            Self::Dotted => Some(vec![1.0, 3.0]),
+            Self::DashDot => Some(vec![6.0, 2.0, 1.0, 2.0]),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Rgb(pub u8, pub u8, pub u8);
+
+impl Rgb {
+    pub const BLACK: Self = Self(0, 0, 0);
+    pub const WHITE: Self = Self(255, 255, 255);
+
+    pub fn for_relationship(
+        category: &str,
+        color_token: Option<&str>,
+        color_mode: ColorMode,
+    ) -> Self {
+        if category != "association" {
+            return match (color_mode, color_token) {
+                (ColorMode::Color, Some(token)) if !token.is_empty() && token != "neutral" => {
+                    Self::print_safe_color(token)
+                }
+                _ => Self::BLACK,
+            };
+        }
+        let token = color_token.unwrap_or("neutral");
+        match color_mode {
+            ColorMode::Grayscale => match token {
+                "red" => Self(40, 40, 40),
+                "blue" => Self(52, 52, 52),
+                "purple" => Self(62, 62, 62),
+                "neutral" => Self(68, 68, 68),
+                "green" => Self(76, 76, 76),
+                "teal" => Self(84, 84, 84),
+                "amber" => Self(96, 96, 96),
+                _ => Self(68, 68, 68),
+            },
+            ColorMode::Color => Self::print_safe_color(token),
+        }
+    }
+
+    fn print_safe_color(token: &str) -> Self {
+        match token {
+            "blue" => Self(29, 78, 137),
+            "green" => Self(27, 107, 66),
+            "amber" => Self(154, 88, 16),
+            "red" => Self(166, 38, 38),
+            "purple" => Self(107, 45, 139),
+            "teal" => Self(19, 108, 114),
+            _ => Self(71, 85, 105),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub enum Draw {
@@ -32,7 +124,38 @@ pub enum Draw {
         y: f32,
         to_x: f32,
         to_y: f32,
-        dash: usize,
+        dash: DashPattern,
+        width: f32,
+        color: Rgb,
+    },
+    Curve {
+        x: f32,
+        y: f32,
+        c1_x: f32,
+        c1_y: f32,
+        c2_x: f32,
+        c2_y: f32,
+        to_x: f32,
+        to_y: f32,
+        dash: DashPattern,
+        width: f32,
+        color: Rgb,
+    },
+    ArrowHead {
+        tip_x: f32,
+        tip_y: f32,
+        dir_x: f32,
+        dir_y: f32,
+        length: f32,
+        width: f32,
+        color: Rgb,
+    },
+    FillRect {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        color: Rgb,
     },
     Rect {
         x: f32,
@@ -173,6 +296,27 @@ impl<'a> Layout<'a> {
             || (!self.vertical() && self.cursor + amount > y + h)
         {
             self.new_page();
+        }
+    }
+    pub fn reserve_horizontal_block(&mut self, height: f32) -> (f32, f32, f32) {
+        let (x, y, _w, h) = self.bounds();
+        if self.vertical() {
+            let avail_w = self.cursor - x - 12.0;
+            if avail_w >= 140.0 && height <= h {
+                self.cursor = x;
+                (x, y + 8.0, avail_w)
+            } else {
+                self.new_page();
+                let (nx, ny, nw, _) = self.bounds();
+                self.cursor = nx;
+                (nx, ny + 8.0, nw)
+            }
+        } else {
+            self.reserve(height.min(h));
+            let (nx, _, nw, _) = self.bounds();
+            let top = self.cursor;
+            self.cursor += height;
+            (nx, top, nw)
         }
     }
     pub fn paragraph(&mut self, text: &str, size: f32, target: Option<String>) {
@@ -421,7 +565,9 @@ impl<'a> Layout<'a> {
                 y: baseline,
                 to_x: x + w * 0.62,
                 to_y: baseline,
-                dash: 0,
+                dash: DashPattern::Solid,
+                width: 0.75,
+                color: Rgb::BLACK,
             });
             let start = (baseline + 45.0).min(y + h * 0.72);
             for (i, text) in meta.into_iter().enumerate() {
@@ -594,13 +740,7 @@ pub fn book<'a>(
         .collect();
     let mut related: BTreeMap<&str, Vec<&serde_json::Value>> = BTreeMap::new();
     for r in records(data, "relationships") {
-        if string(r, "category") == "parent"
-            && !plan
-                .scope
-                .parent_types
-                .iter()
-                .any(|kind| kind == string(r, "type"))
-        {
+        if !relationship_matches_plan(r, plan) {
             continue;
         }
         related
@@ -780,10 +920,14 @@ pub fn book<'a>(
                         size * 1.25,
                         None,
                     );
+                    let branch_label = if selection.association_branch == Some(entry.branch) {
+                        "关联人物分节".to_string()
+                    } else {
+                        format!("分支 {}", entry.branch)
+                    };
                     book.paragraph(
                         &format!(
-                            "分支 {} · {}",
-                            entry.branch,
+                            "{branch_label} · {}",
                             entry
                                 .generation
                                 .map(|v| format!("第 {v} 世"))
@@ -856,50 +1000,108 @@ pub fn book<'a>(
                         }
                     }
                     if plan.field("relationships") {
-                        for r in related.get(entry.id.as_str()).into_iter().flatten() {
-                            let outgoing = string(r, "fromPersonId") == entry.id;
-                            let other = string(
-                                r,
-                                if outgoing {
-                                    "toPersonId"
+                        let mut person_rels: Vec<&serde_json::Value> = related
+                            .get(entry.id.as_str())
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .collect();
+                        person_rels.sort_by(|a, b| {
+                            relation_sort_key(a, &entry.id, &entries, &selection.relation_types)
+                                .cmp(&relation_sort_key(
+                                    b,
+                                    &entry.id,
+                                    &entries,
+                                    &selection.relation_types,
+                                ))
+                        });
+                        let (kin_rels, assoc_rels): (Vec<_>, Vec<_>) = person_rels
+                            .into_iter()
+                            .partition(|r| string(r, "category") != "association");
+                        if !kin_rels.is_empty() {
+                            book.paragraph("亲属关系", size, None);
+                            for r in kin_rels {
+                                let outgoing = string(r, "fromPersonId") == entry.id;
+                                let other = string(
+                                    r,
+                                    if outgoing {
+                                        "toPersonId"
+                                    } else {
+                                        "fromPersonId"
+                                    },
+                                );
+                                let label = relation_label(r, outgoing, &selection.relation_types);
+                                let direction = if string(r, "category") == "partner" {
+                                    "与"
+                                } else if outgoing {
+                                    "对子女／受监护人"
                                 } else {
-                                    "fromPersonId"
-                                },
-                            );
-                            let direction = if string(r, "category") == "partner" {
-                                "与"
-                            } else if outgoing {
-                                "对子女／受监护人"
-                            } else {
-                                "与父母／监护人"
-                            };
-                            let Some(other) = entries.get(other) else {
+                                    "与父母／监护人"
+                                };
+                                let Some(other) = entries.get(other) else {
+                                    book.paragraph(
+                                        &format!("{label}：{direction}范围外人物（未收录详情）"),
+                                        size,
+                                        None,
+                                    );
+                                    continue;
+                                };
+                                let span = period(r);
                                 book.paragraph(
                                     &format!(
-                                        "{}：{direction}范围外人物（未收录详情）",
-                                        relation_label(r)
+                                        "{label}：{direction}【{}】{}，{}{}",
+                                        other.number,
+                                        other.name,
+                                        book.reference(&other.id),
+                                        if span.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!("；{span}")
+                                        }
                                     ),
                                     size,
-                                    None,
+                                    Some(other.id.clone()),
                                 );
-                                continue;
-                            };
-                            book.paragraph(
-                                &format!(
-                                    "{}：{direction}【{}】{}，{}{}",
-                                    relation_label(r),
-                                    other.number,
-                                    other.name,
-                                    book.reference(&other.id),
-                                    if period(r).is_empty() {
-                                        String::new()
+                            }
+                        }
+                        if !assoc_rels.is_empty() {
+                            book.paragraph("关联关系", size, None);
+                            for r in assoc_rels {
+                                let outgoing = string(r, "fromPersonId") == entry.id;
+                                let other = string(
+                                    r,
+                                    if outgoing {
+                                        "toPersonId"
                                     } else {
-                                        format!("；{}", period(r))
-                                    }
-                                ),
-                                size,
-                                Some(other.id.clone()),
-                            );
+                                        "fromPersonId"
+                                    },
+                                );
+                                let label = relation_label(r, outgoing, &selection.relation_types);
+                                let Some(other) = entries.get(other) else {
+                                    book.paragraph(
+                                        &format!("{label}：与范围外人物（未收录详情）"),
+                                        size,
+                                        None,
+                                    );
+                                    continue;
+                                };
+                                let span = period(r);
+                                book.paragraph(
+                                    &format!(
+                                        "{label}：与【{}】{}，{}{}",
+                                        other.number,
+                                        other.name,
+                                        book.reference(&other.id),
+                                        if span.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!("；{span}")
+                                        }
+                                    ),
+                                    size,
+                                    Some(other.id.clone()),
+                                );
+                            }
                         }
                     }
                     if plan.field("careers") {

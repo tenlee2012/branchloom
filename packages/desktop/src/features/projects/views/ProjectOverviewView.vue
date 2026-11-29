@@ -4,6 +4,7 @@ import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import {
   IconArrowRight,
+  IconArrowsExchange,
   IconClock,
   IconFileImport,
   IconHistory,
@@ -50,6 +51,13 @@ const managementLinks = computed(() => [
     description: t('编排谱册与世系挂图，导出打印 PDF'),
     icon: IconPrinter,
     to: `/project/${projectId.value}/manage/publication`,
+  },
+  {
+    label: t('关系类型'),
+    ariaLabel: t('关系类型管理'),
+    description: t('管理自定义关系词表与视觉样式'),
+    icon: IconArrowsExchange,
+    to: `/project/${projectId.value}/manage/relation-types`,
   },
   {
     label: t('项目设置'),

@@ -450,13 +450,15 @@ fn family_sets(person_id: &str, relationships: &[Value]) -> FamilySets {
                     family.children.insert(to.to_owned());
                 }
             }
-        } else if from == Some(person_id) {
-            if let Some(to) = to {
-                family.partners.insert(to.to_owned());
-            }
-        } else if to == Some(person_id) {
-            if let Some(from) = from {
-                family.partners.insert(from.to_owned());
+        } else if string(relationship, "category") == Some("partner") {
+            if from == Some(person_id) {
+                if let Some(to) = to {
+                    family.partners.insert(to.to_owned());
+                }
+            } else if to == Some(person_id) {
+                if let Some(from) = from {
+                    family.partners.insert(from.to_owned());
+                }
             }
         }
     }
@@ -679,5 +681,39 @@ mod tests {
             score_duplicate_candidates(&[left, right], &[], &[], &[], &[], &[]).len(),
             1
         );
+    }
+
+    #[test]
+    fn association_relationships_are_not_counted_as_partners() {
+        let mut left = person("person-a", "阿波罗", "courtesy");
+        let mut right = person("person-b", "阿波罗", "courtesy");
+        left["sex"] = json!("unknown");
+        right["sex"] = json!("unknown");
+        let mentor = person("silenus", "西勒诺斯", "personal");
+        let relationships = vec![
+            json!({
+                "category": "association",
+                "type": "custom",
+                "relationTypeId": "rt-mentor",
+                "fromPersonId": "silenus",
+                "toPersonId": "person-a"
+            }),
+            json!({
+                "category": "association",
+                "type": "custom",
+                "relationTypeId": "rt-mentor",
+                "fromPersonId": "silenus",
+                "toPersonId": "person-b"
+            }),
+        ];
+        assert!(score_duplicate_candidates(
+            &[left, right, mentor],
+            &relationships,
+            &[],
+            &[],
+            &[],
+            &[]
+        )
+        .is_empty());
     }
 }

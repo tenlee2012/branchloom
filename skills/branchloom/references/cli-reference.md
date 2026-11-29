@@ -3,9 +3,10 @@
 The machine protocol version is `3`. Read only the sections needed for the operation.
 
 The app's **编印族谱** workflow generates PDF books and charts. It has no public CLI command.
-Optional project `publicationPlans` are preserved in complete project exchange and sync, but are
-not an accepted `project update` input. New project exports use format `1.1.0`; the reader also
-accepts `1.0.0`. This file format change does not change CLI contract version `3`.
+Optional project `publicationPlans`, optional `displayStyle`, and custom `relationTypes` are preserved in complete project
+exchange and sync, but `publicationPlans` and `displayStyle` are not accepted `project update` inputs (existing values are preserved when updating project metadata). New project
+exports use format `1.2.0` (`requiredFeatures` includes `"relation-types"`); the reader also
+accepts `1.0.0` and `1.1.0`. This file format change does not change CLI contract version `3`.
 Conversational approval rules live in [SKILL.md](../SKILL.md#preview-and-authorization);
 the examples below describe CLI syntax and do not grant permission to apply.
 
@@ -21,8 +22,9 @@ For a missing or incompatible installation, follow [startup handling](../SKILL.m
 branchloom <resource> <action> [options]
 ```
 
-Resources: `project`, `person`, `organization`, `career`, `title`, `relationship`, `event`, `place`,
-`source`, `citation`, `attachment`, `github`, and `batch` (only `run`). Special command: `doctor`.
+Resources: `project`, `person`, `organization`, `career`, `title`, `relation-type`, `relationship`,
+`event`, `place`, `source`, `citation`, `attachment`, `github`, and `batch` (only `run`). Special
+command: `doctor`.
 
 Use `<resource> describe --output json` to retrieve current actions, scope, fields, filters, enum
 values, and write schemas. Only `schemaStatus: published` is safe for schema-driven AI writes.
@@ -33,6 +35,7 @@ Check the relevant entries in `doctor.data.capabilities`:
 | Operation | Capability |
 | --- | --- |
 | Schema discovery | `describe.write-schema` |
+| Relation type vocabulary writes | `relation-type.write-schema` |
 | Event, relationship, source, or citation writes | `event.write-schema`, `relationship.write-schema`, `source.write-schema`, or `citation.write-schema`, respectively |
 | Atomic people and relationships | `batch.person-relationship-atomic` |
 | Local avatar import | `attachment.person-avatar-local-file` |
@@ -50,7 +53,9 @@ container whose extracted project tree matches the GitHub working tree.
 
 `.ged` and `.gedcom` select GEDCOM exchange automatically; `--format gedcom` is also accepted.
 GEDCOM import/export uses the same preview, etag, overwrite, and destructive-confirmation protocol.
-Inspect `summary.warnings` because GEDCOM does not preserve every Branchloom extension record.
+GEDCOM export skips custom relation types and `association`/custom relationships; inspect
+`summary.warnings`, `summary.skippedCustomRelationships`, and `summary.skippedRelationTypes` in
+both preview and applied responses, and recommend `.blp` for lossless backup.
 An import over an existing project ID requires `--overwrite` and the returned destructive token.
 
 ## Scope and input
@@ -137,9 +142,11 @@ accept stdin, updates, overwrites, deletes, or other resources.
 
 The person payload may include structured `birth` and `death` fields; recording a person's birth
 does not require an `event/create` unless the user explicitly asks for an event. A relationship may
-include existing same-project source IDs in `sourceIds`. Creating a missing source, creating a
-separate event, or creating a formal citation is outside this batch subset and cannot be silently
-split from an atomic request.
+include existing same-project source IDs in `sourceIds`, and may reference an existing same-project
+`relationTypeId` (with `type: "custom"`, optional `certainty` and `tradition`) for custom `parent`,
+`partner`, or `association` relationships. Creating a new `RelationType`, creating a missing source,
+creating a separate event, or creating a formal citation is outside this batch subset and cannot be
+silently split from an atomic request.
 
 ## Snapshots and avatars
 
@@ -236,25 +243,64 @@ coordinate editing and clearing. This section describes stored data and does not
 schema-driven place writes. `.blp`, snapshots, and GitHub sync retain coordinates. Sync treats
 the coordinate pair as one field. GEDCOM omits GPS coordinates and warns during export.
 
-## Relationship input
+## Relation type input
 
-Relationships use the `add` action and are always high risk:
+Project-level custom relation vocabularies support `describe`, `list`, `get`, `create`, `update`,
+`delete`, `usage`, and `import-preset`:
 
 ```json
 {
-  "fromPersonId": "parent-person-id",
-  "toPersonId": "child-person-id",
-  "category": "parent",
-  "type": "biological",
+  "topology": "association",
+  "name": "师徒",
+  "direction": "directed",
+  "fromRole": "师父",
+  "toRole": "徒弟",
+  "lineStyle": "dash_dot",
+  "colorToken": "amber",
+  "description": "传道授业或引导关系",
+  "sortOrder": 10
+}
+```
+
+- `topology`: `parent | partner | association`.
+- `direction`: `directed | symmetric` (`parent` requires `directed`; `partner` requires `symmetric`; `association` allows both).
+- `fromRole` and `toRole`: required (1–32 chars) when `direction` is `directed`; optional when `symmetric`.
+- `lineStyle`: `solid | long_dashed | short_dashed | dotted | dash_dot`.
+- `colorToken`: `neutral | blue | green | amber | red | purple | teal`.
+- `name` (1–64 chars after trim) is unique per `(project, topology)` under normalized whitespace/case folding.
+- `topology` and `direction` are locked once referenced by any active relationship.
+- `usage`: `branchloom relation-type usage --project <project-id> --id <id> --output json` returns `{ relationships, publicationPlans }`.
+- `import-preset`: `branchloom relation-type import-preset --project <project-id> --preset <general-clan|myth-literature> --output json` previews and idempotently imports built-in presets, skipping existing normalized names.
+- `delete` requires `--confirm-destructive` and is rejected with `RELATION_TYPE_IN_USE` (exit code `4`) if any active relationship references the type.
+
+## Relationship input
+
+Relationships use the `add`, `update`, and `remove` actions and are always high risk:
+
+```json
+{
+  "fromPersonId": "silenus-person-id",
+  "toPersonId": "dionysus-person-id",
+  "category": "association",
+  "type": "custom",
+  "relationTypeId": "mentor-type-id",
+  "certainty": "legendary",
+  "tradition": "古希腊狄俄尼索斯神话",
   "sourceIds": ["source-id"],
   "notes": "史料说明"
 }
 ```
 
-For `category: parent`, `type` is `biological`, `adoptive`, `step`, or `guardian`. For
-`category: partner`, `type` is `engaged`, `married`, `partner`, `separated`, or `divorced`.
-`sourceIds` and `notes` receive empty defaults. Both people, an optional `placeId`, and every source
-must exist in the same project. Self-relations and cycles are permitted by the data model.
+For `category: parent`, `type` is `biological`, `adoptive`, `step`, `guardian`, or `custom`. For
+`category: partner`, `type` is `engaged`, `married`, `partner`, `separated`, `divorced`, or `custom`.
+For `category: association`, `type` is always `custom`. `relationTypeId` is required if and only if
+`type` is `custom`, must exist in the same project, and must match `relationType.topology == category`.
+Optional `certainty` is `confirmed | disputed | legendary` (default `confirmed`); optional `tradition`
+holds up to 120 characters. `sourceIds` and `notes` receive empty defaults. Symmetric relationships
+(`category: partner`, or `category: association` with `direction: symmetric`) normalize endpoints
+lexicographically. Uniqueness is keyed by `(category, type, relationTypeId?, fromPersonId, toPersonId)`,
+so multiple distinct relationships may coexist between the same pair. Self-relations and cycles are
+permitted by the data model.
 
 ## Source and citation input
 
@@ -337,6 +383,7 @@ Use `error.code` and details from the returned envelope; do not infer success fr
 | `STALE_PREVIEW`, `REVISION_CONFLICT` | Discard old tokens, prepare a fresh preview, and obtain confirmation of the new plan. Pause autonomous writes. |
 | `DESTRUCTIVE_CONFIRMATION_REQUIRED` | Check the reviewed preview and replay its destructive token only after the applicable approval; do not invent a token or use `--yes`. |
 | `SYNC_CONFLICT` | Collect explicit conflict choices and preview again as described below. |
+| `RELATION_TYPE_IN_USE` | Inspect `relation-type usage` and `error.details.relationshipIds`. Do not silently delete referencing relationships; ask the user whether to reassign or remove them first. |
 | `UNKNOWN_OPTION`, `UNSUPPORTED_ACTION`, `UNSUPPORTED_RESOURCE`, `VALIDATION_ERROR` | Check `describe` and error details. Correct preparation errors without changing intent; duplicates, blocked references, or plan changes need direction. Autonomous writes pause on validation failure. |
 | `UNSUPPORTED_VERSION`, incompatible doctor result, or unexpected contract version | Stop data operations and repair CLI and Skill together through desktop. |
 | Data directory, profile, permission, storage, or lock failure | Run doctor once with the same selected scope and report focused findings. Configuration errors may use exit code `2`; I/O errors use `1`. |

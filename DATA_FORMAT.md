@@ -5,8 +5,8 @@ Branchloom 使用一种基于 JSON-LD 1.1 的开放文本格式保存族谱项�
 
 > - 状态：v1 核心格式已实现；字段级 context 与 Schema 约束仍在完善
 > - 格式名称：Branchloom JSON-LD Repository Format
-> - 格式版本：`1.1.0`
-> - 最后更新：2026-10-06
+> - 格式版本：`1.2.0`
+> - 最后更新：2026-11-24
 
 如果你只是想了解自己的数据如何保存，请先阅读“快速理解”和“一个最小例子”。如果你
 准备实现导入器、导出器或同步客户端，请继续阅读后面的完整规则。
@@ -175,6 +175,7 @@ context/
 
 data/
   people/ab/<uuid>.jsonld
+  relation-types/ab/<uuid>.jsonld
   relationships/ab/<uuid>.jsonld
   events/ab/<uuid>.jsonld
   places/ab/<uuid>.jsonld
@@ -225,7 +226,7 @@ media/** filter=lfs diff=lfs merge=lfs -text
   "@id": "urn:uuid:018f9690-0a12-7e11-8b94-39c71d9c15ef",
   "@type": "Repository",
   "format": "branchloom-json-ld",
-  "formatVersion": "1.1.0",
+  "formatVersion": "1.2.0",
   "project": "urn:uuid:018f96ab-2f41-7d31-91f8-11a04ce81b21",
   "projectFile": "project.jsonld",
   "contextDocument": {
@@ -238,6 +239,7 @@ media/** filter=lfs diff=lfs merge=lfs -text
     "organizations",
     "careers",
     "person-titles",
+    "relation-types",
     "git-lfs-media"
   ]
 }
@@ -272,6 +274,7 @@ media/** filter=lfs diff=lfs merge=lfs -text
     "Repository": "bl:Repository",
     "Project": "bl:Project",
     "Person": "schema:Person",
+    "RelationType": "bl:RelationType",
     "Relationship": "bl:Relationship",
     "FamilyEvent": "bl:FamilyEvent",
     "Place": "schema:Place",
@@ -438,9 +441,13 @@ exact | about | before | after | range | unknown
 - `name` 去除首尾空白后不能为空。
 - `defaultPerson` 必须引用当前存在的人物。
 - `coverAttachment` 必须引用当前存在的图片附件。
+- `displayStyle` 为可选对象，用于保存项目的家谱图展示风格与全应用主题偏好；缺省时视作 `{ "theme": "atelier", "edgeRouting": "auto" }`：
+  - `theme`：必填字符串，允许值为 `atelier`（典藏谱牒）、`studio`（极简现代）、`obsidian`（暗夜星图）。
+  - `edgeRouting`：可选字符串，允许值为 `auto`、`orthogonal`、`bezier`；省略时按 `auto` 解析（`studio` 默认 `bezier`，其余默认 `orthogonal`）。
+  - 随 JSON-LD 工作树、`.blp` 与项目快照保留，并在 GitHub 三方合并中按字段级规则合并；非法取值由共享核心拒绝。
 - `backupSchedule`、`lastBackupAt` 等设备设置不进入项目文件。
 
-### 编印方案（1.1.0）
+### 编印方案（1.1.0，1.2.0 扩展）
 
 项目增加可选的 `publicationPlans` 数组，缺省为空，导出时空数组可以省略。它属于可迁移的项目资料，随 JSON-LD 工作树、`.blp` 及项目快照保存；成品 PDF、临时任务和预览缓存不进入项目。生成 PDF 不修改项目资料。
 
@@ -450,16 +457,16 @@ exact | about | before | after | range | unknown
 | --- | --- |
 | `name`, `format` | 方案名称；`modern`、`traditional` 或 `chart` |
 | `title`, `subtitle`, `editor`, `edition`, `date`, `preface` | 用户填写的封面和谱序文字 |
-| `scope` | `mode`（all/branch/ancestors/descendants）、`roots`、`generations`（null 表示不限）、`startGeneration`、`partners`、`parentTypes`、`exclude` |
+| `scope` | `mode`（all/branch/ancestors/descendants）、`roots`、`generations`（null 表示不限）、`startGeneration`、`partners`、`parentTypes`（biological/adoptive/step/guardian/custom）、`associationMode`（none/withinSelected/oneHop，1.2.0 可选，缺省 `none`）、`customRelationTypeIds`（1.2.0 可选，空数组表示不限自定义类型）、`exclude` |
 | `chapters` | 依次启用的 cover/preface/contents/tree/biographies/events/sources/appendices/index |
 | `fields` | 启用的 names/status/dates/places/biography/notes/relationships/careers/titles/photos/citations |
 | `paper` | `widthMm`, `heightMm`, `marginMm`, `gutterMm`, `fontSize`, `duplex` |
-| `chart` | `tiled`, `fontSize`, `overlapMm` |
+| `chart` | `tiled`, `fontSize`, `overlapMm`；1.2.0 可选扩展：`layout`（generations/network，缺省 `generations`）、`associationDisplay`（cardsOnly/linesAndCards/biographiesOnly）、`associationLineTypeIds`（空数组表示全部已收录关联类型）、`colorMode`（grayscale/color，缺省 `grayscale`）、`showEdgeLabels`（布尔值，缺省 `true`） |
 | `coverAttachmentId` | 封面附件 ID 或 null |
 | `images` | `{ attachmentId, personId, caption }`；personId 为 null 时作为史料插页 |
 | `appendices` | `{ attachmentId, pages }`；页码表达式如 `2,1-3`，一基页码，保留顺序和重复页 |
 
-方案中的实体引用保留应用稳定 ID，不转换为文件路径；生成时从同一项目快照解析，不允许跨项目取资料。兼容已有导入记录的非 UUID 稳定 ID。资料删除后不隐式改写方案，失效的根人物或所选附件在生成时明确报错，用户调整方案后重试。
+方案中的实体引用保留应用稳定 ID，不转换为文件路径；生成时从同一项目快照解析，不允许跨项目取资料。兼容已有导入记录的非 UUID 稳定 ID。资料删除后不隐式改写方案，失效的根人物、自定义关系类型 ID 或所选附件在生成时明确报错，用户调整方案后重试。
 
 共享核心校验字段类型、枚举、重复章节、纸面范围和页码表达式；未知方案字段不能静默丢弃。每项目最多 100 套方案；方案设置采用项目 revision 并发保护。同一 `publicationPlans` 字段的并发修改按现有字段级三方合并规则处理，不能假定两端各增一套方案会自动合并。
 
@@ -505,30 +512,81 @@ alias | custom
 - `custom` 姓名必须有 `customTypeLabel`。
 - 头像引用附件 ID，不保存本地绝对路径或临时 URL。
 
+## 关系类型词表（1.2.0）
+
+每个项目维护自己的可扩展关系词表，实体类型为 `RelationType`，保存在
+`data/relation-types/<ab>/<uuid>.jsonld`：
+
+```json
+{
+  "@context": "https://branchloom.app/context/v1",
+  "@id": "urn:uuid:019a1100-0000-7000-8000-000000000001",
+  "@type": "RelationType",
+  "project": "urn:uuid:018f96ab-2f41-7d31-91f8-11a04ce81b21",
+  "revision": 1,
+  "topology": "association",
+  "name": "师徒",
+  "direction": "directed",
+  "fromRole": "师父",
+  "toRole": "徒弟",
+  "lineStyle": "dash_dot",
+  "colorToken": "amber",
+  "description": "传道授业或引导关系",
+  "sortOrder": 10,
+  "createdAt": "2026-11-23T15:00:00.000Z",
+  "updatedAt": "2026-11-23T15:00:00.000Z"
+}
+```
+
+规则：
+
+- `topology`：`parent | partner | association`；一旦被活动 `Relationship` 引用，禁止修改。
+- `name`：去除首尾空白后长度 1～64 字符；同一项目同一 `topology` 下规范化名称（去空白、小写折叠）唯一。
+- `direction`：`directed | symmetric`。`topology = parent` 强制 `directed`；`topology = partner` 强制 `symmetric`；`topology = association` 二者皆可。被活动 `Relationship` 引用时禁止切换。
+- `fromRole`、`toRole`：`direction = directed` 时均不能为空（1～32 字符）；`direction = symmetric` 时允许为空字符串。
+- `lineStyle`：`solid | long_dashed | short_dashed | dotted | dash_dot`。
+- `colorToken`：`neutral | blue | green | amber | red | purple | teal`，不接受裸色值。
+- `description`：允许为空字符串，上限 500 字符。
+- `sortOrder`：整数，范围 `-10000..=10000`，默认 `0`；并列按 `name`、`id` 确定性排序。
+- 硬删除保护：仍被任何活动 `Relationship` 引用时核心拒绝删除（错误码 `RELATION_TYPE_IN_USE`），不静默级联删除关系。
+
 ## 关系
 
-关系不是人物上的简单字段，而是独立实体，因为关系本身可以有日期、地点、来源和备注。
+关系不是人物上的简单字段，而是独立实体，因为关系本身可以有日期、地点、来源、确定性、传承说明和备注。
 
 父母关系：
 
 ```text
 category = parent
-relationType = biological | adoptive | step | guardian
+type = biological | adoptive | step | guardian | custom
 ```
 
 伴侣关系：
 
 ```text
 category = partner
-relationType = engaged | married | partner | separated | divorced
+type = engaged | married | partner | separated | divorced | custom
 ```
+
+关联关系（1.2.0）：
+
+```text
+category = association
+type = custom
+```
+
+1.2.0 扩展字段：
+
+- `relationTypeId`（可选稳定 ID）：当且仅当 `type = "custom"` 时必填，必须引用同项目内已存在的 `RelationType`，且 `relationship.category == relationType.topology`。内置类型禁止携带 `relationTypeId`。
+- `certainty`（可选）：`confirmed | disputed | legendary`，缺省视为 `confirmed`。
+- `tradition`（可选）：简短传承或版本说明，上限 120 字符；具体出处与引文仍通过 `Citation` 关联。
 
 规则：
 
 - 父母关系方向固定为父母或监护人 `fromPerson` 指向子女或被监护人 `toPerson`。
-- 伴侣关系是对称关系，保存时两个 URI 按字典序归一化。
+- 对称关系（`category = partner`，或 `category = association` 且对应 `RelationType.direction = symmetric`）保存时两个人物 ID 按字典序归一化。
+- 活动关系唯一键为 `(category, type, relationTypeId?, fromPersonId, toPersonId)`：同一对人物允许并存多条不同语义的关系，但不能存在完全重复的活动关系。
 - 允许自关系及亲属关系环路，不以家谱是否常见作为拒绝条件。
-- 不能存在完全重复的活动关系。
 
 兄弟姐妹、祖父母、孙辈等可以从基本关系推导，不保存重复边。
 
@@ -780,7 +838,7 @@ Git 历史可能继续包含删除前的数据。删除当前文件不等于从�
 ```text
 Branchloom-Operation: <uuid>
 Branchloom-Device: <uuid>
-Branchloom-Format: 1.1.0
+Branchloom-Format: 1.2.0
 ```
 
 设备 ID 用于诊断，不包含账号 token 或私人凭据。
@@ -803,6 +861,7 @@ theirs = 远端修改
 - 集合按元素 URI 合并。
 - 一方删除、另一方修改同一实体时产生实体冲突。
 - 合并关系后重新检查重复关系和引用完整性，允许亲属关系中的自关系与环路。
+- `data/relation-types/**` 纳入字段级三方合并；合并后额外检查：① 两端新增不同 ID 但同 `topology` 同规范化名称的 `RelationType` 时产生冲突；② 一端删除 `RelationType`、另一端新增引用它的 `Relationship` 时产生实体级冲突，未解决前禁止 Push。
 - 不能简单采用“时间最新”或“revision 最大”的版本。
 - 不能只依赖 Git 文本冲突标记作为最终业务结果。
 
@@ -840,7 +899,8 @@ theirs = 远端修改
 - 所有引用目标存在并且类型匹配。
 - 每个人物都有有效主姓名。
 - 地点和机构层级没有环路。
-- 亲属关系的端点存在且属于同一项目；自关系与环路合法。
+- 项目内同一 `topology` 下 `RelationType` 的规范化名称唯一；自定义关系的 `relationTypeId` 必须指向同项目已存在的 `RelationType` 且 `category == topology`。
+- 关系的端点存在且属于同一项目；自关系与环路合法。
 - 当前履历没有结束日期。
 - 引用和附件关联目标存在。
 - 附件大小与 SHA-256 一致。
@@ -856,6 +916,7 @@ JSON Schema 负责单文件结构。跨文件引用、图环路、附件内容�
 repository.schema.json
 project.schema.json
 person.schema.json
+relation-type.schema.json
 relationship.schema.json
 event.schema.json
 place.schema.json
@@ -882,7 +943,7 @@ Schema 应约束字段类型、必填字段、enum、UUID、URI、时间戳、�
 
 客户端行为：
 
-当前实现读取 `1.0.0` 和 `1.1.0`，新导出统一写 `1.1.0`。旧实现只接受 `1.0.0`，因此会明确拒绝新版项目，避免写回时丢失编印方案。SQLite 使用向前迁移 `0006_publication_plans.sql` 升级到 schema 6；公共 CLI 协议仍为 contract version 3，文件格式版本与协议版本相互独立。
+当前实现读取 `1.0.0`、`1.1.0` 和 `1.2.0`（读旧格式时 `relationTypes` 缺省为空集合），新导出统一写 `1.2.0` 并在根清单 `requiredFeatures` 中声明 `"relation-types"`。旧实现只接受 `1.0.0` / `1.1.0`，因此会明确拒绝新版项目，避免写回时静默丢失自定义关系词表与扩展关系。SQLite 使用向前迁移 `0007_relation_types.sql` 升级到 schema 7，并使用 `0008_project_display_style.sql` 升级到 schema 8（记录 `project_display_style_format` 元数据以保护可选的 `project.displayStyle`）；公共 CLI 协议仍为 contract version 3，文件格式版本与协议版本相互独立。
 
 - 不理解 major 版本时必须拒绝写入。
 - 不理解 `requiredFeatures` 时只能只读打开或明确拒绝。
@@ -917,8 +978,7 @@ GEDCOM 导入会转换为稳定的 Branchloom 实体；导出 GEDCOM 时，无�
 - 生卒与婚姻地点按名称去重后映射为地点实体。
 - 导出使用 GEDCOM 5.5.1 UTF-8，并写入 `_BRANCHLOOM_PROJECT_ID` 与 `_BRANCHLOOM_ID`
   扩展标签，使 Branchloom 往返导入时保持稳定 ID。
-- 组织、履历、称号、独立事件、来源、引文、附件和维护问题暂不写入 GEDCOM；存在这些
-  资料时导出结果会警告用户使用 `.blp` 保存完整备份。
+- 自定义关系词表、`association` 关系、自定义类型关系、组织、履历、称号、独立事件、来源、引文、附件和维护问题暂不写入 GEDCOM；存在这些资料时导出预览与结果摘要会统计未导出数量及原因，并提醒用户使用 `.blp` 保存完整备份。
 
 ## 隐私和安全
 

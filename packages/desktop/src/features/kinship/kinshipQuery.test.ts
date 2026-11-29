@@ -180,4 +180,126 @@ describe('two-person kinship query', () => {
     await wrapper.findAll('.kinship-picker__results button').at(-1)!.trigger('click')
     expect(wrapper.emitted('update:modelValue')?.[0]).toEqual(['test-person-34'])
   })
+
+  it('splits multi-path kinship terms and direct associations with bidirectional roles', async () => {
+    const repository = makeRepository()
+    const mentorType = await repository.saveRelationType({
+      id: 'rt-mentor',
+      projectId: 'project-demo-family',
+      topology: 'association',
+      name: '师徒',
+      direction: 'directed',
+      fromRole: '师父',
+      toRole: '徒弟',
+      lineStyle: 'dash_dot',
+      colorToken: 'amber',
+      description: '',
+      sortOrder: 10,
+      createdAt: '2032-03-04T05:06:07.000Z',
+      updatedAt: '2032-03-04T05:06:07.000Z',
+    })
+    // Make person-lin-chen and person-lin-bo both siblings (via lin-hai) and spouses
+    await repository.savePerson({
+      id: 'person-sibling-spouse',
+      projectId: 'project-demo-family',
+      names: [{ value: '赫拉测试', type: 'personal', primary: true }],
+      sex: 'female',
+      status: 'living',
+      biography: '',
+      notes: '',
+      sourceIds: [],
+      updatedAt: '2032-03-04T05:06:07.000Z',
+    })
+    await repository.saveRelationship({
+      id: 'rel-parent-hera',
+      projectId: 'project-demo-family',
+      category: 'parent',
+      type: 'biological',
+      fromPersonId: 'person-lin-hai',
+      toPersonId: 'person-sibling-spouse',
+      notes: '',
+      sourceIds: [],
+    })
+    await repository.saveRelationship({
+      id: 'rel-spouse-sibling',
+      projectId: 'project-demo-family',
+      category: 'partner',
+      type: 'married',
+      fromPersonId: 'person-lin-chen',
+      toPersonId: 'person-sibling-spouse',
+      notes: '',
+      sourceIds: [],
+    })
+    await repository.saveRelationship({
+      id: 'rel-mentor-pair',
+      projectId: 'project-demo-family',
+      category: 'association',
+      type: 'custom',
+      relationTypeId: mentorType.id,
+      fromPersonId: 'person-lin-chen',
+      toPersonId: 'person-sibling-spouse',
+      certainty: 'legendary',
+      tradition: '神话异说',
+      notes: '',
+      sourceIds: [],
+    })
+
+    const { wrapper } = await mountQuery('?from=person-lin-chen&to=person-sibling-spouse', repository)
+    const kinshipSection = wrapper.get('[data-kinship-section="kinship"]')
+    expect(kinshipSection.text()).toContain('亲属称呼')
+    expect(kinshipSection.get('[data-kinship-direction="forward"]').text()).toContain('同时也是')
+    expect(kinshipSection.get('[data-kinship-independent-groups]').text()).toContain('多条独立亲属路径')
+
+    const assocSection = wrapper.get('[data-kinship-section="associations"]')
+    expect(assocSection.text()).toContain('其他关联关系')
+    expect(assocSection.text()).toContain('林晨（师父） → 赫拉测试（徒弟）')
+    expect(assocSection.text()).toContain('徒弟（师徒）')
+    expect(assocSection.text()).toContain('师父（师徒）')
+    expect(assocSection.text()).toContain('〔传说／异说：神话异说〕')
+  })
+
+  it('shows direct associations even when no kinship path connects two people', async () => {
+    const repository = makeRepository()
+    const rivalType = await repository.saveRelationType({
+      id: 'rt-rival',
+      projectId: 'project-demo-family',
+      topology: 'association',
+      name: '宿敌',
+      direction: 'symmetric',
+      fromRole: '',
+      toRole: '',
+      lineStyle: 'dotted',
+      colorToken: 'red',
+      description: '',
+      sortOrder: 10,
+      createdAt: '2032-03-04T05:06:07.000Z',
+      updatedAt: '2032-03-04T05:06:07.000Z',
+    })
+    await repository.savePerson({
+      id: 'person-outsider',
+      projectId: 'project-demo-family',
+      names: [{ value: '彭透斯测试', type: 'personal', primary: true }],
+      sex: 'male',
+      status: 'living',
+      biography: '',
+      notes: '',
+      sourceIds: [],
+      updatedAt: '2032-03-04T05:06:07.000Z',
+    })
+    await repository.saveRelationship({
+      id: 'rel-rival-only',
+      projectId: 'project-demo-family',
+      category: 'association',
+      type: 'custom',
+      relationTypeId: rivalType.id,
+      fromPersonId: 'person-lin-chen',
+      toPersonId: 'person-outsider',
+      notes: '',
+      sourceIds: [],
+    })
+
+    const { wrapper } = await mountQuery('?from=person-lin-chen&to=person-outsider', repository)
+    expect(wrapper.get('[data-kinship-section="kinship"]').text()).toContain('暂无亲属路径，但存在以下关联关系')
+    expect(wrapper.get('[data-kinship-section="associations"]').text()).toContain('宿敌')
+  })
 })

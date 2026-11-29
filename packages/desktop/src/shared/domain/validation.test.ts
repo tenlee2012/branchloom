@@ -7,6 +7,7 @@ import {
 } from './date'
 import * as relationshipDomain from './relationships'
 import type {
+  AssociationRelationship,
   Attachment,
   AttachmentLink,
   BranchloomRepository,
@@ -15,6 +16,7 @@ import type {
   ParentRelationship,
   Person,
   Place,
+  RelationType,
   Relationship,
   Source,
   PartnerRelationship,
@@ -38,7 +40,42 @@ function person(overrides: Partial<Person> = {}): Person {
   }
 }
 
-const { validateRelationship } = relationshipDomain
+const { validateRelationship, inspectRelationshipNotices } = relationshipDomain
+
+function relationType(overrides: Partial<RelationType> = {}): RelationType {
+  return {
+    id: 'rt-mentor',
+    projectId,
+    revision: 1,
+    topology: 'association',
+    name: '师徒',
+    direction: 'directed',
+    fromRole: '师父',
+    toRole: '徒弟',
+    lineStyle: 'dash_dot',
+    colorToken: 'amber',
+    description: '',
+    sortOrder: 10,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  }
+}
+
+function associationRelationship(overrides: Partial<AssociationRelationship> = {}): AssociationRelationship {
+  return {
+    id: 'relationship-association-test',
+    projectId,
+    fromPersonId: 'person-a',
+    toPersonId: 'person-b',
+    category: 'association',
+    type: 'custom',
+    relationTypeId: 'rt-mentor',
+    notes: '',
+    sourceIds: [],
+    ...overrides,
+  }
+}
 
 function parentRelationship(overrides: Partial<ParentRelationship> = {}): ParentRelationship {
   return {
@@ -303,6 +340,16 @@ describe('relationship domain boundaries', () => {
   it('accepts only structurally complete and correctly discriminated external relationships', () => {
     expect(runtimeRelationshipGuard(parentRelationship())).toBe(true)
     expect(runtimeRelationshipGuard(partnerRelationship())).toBe(true)
+    expect(runtimeRelationshipGuard(associationRelationship())).toBe(true)
+    expect(
+      runtimeRelationshipGuard(parentRelationship({ type: 'custom', relationTypeId: 'rt-custom-parent', certainty: 'legendary', tradition: '古希腊神话' })),
+    ).toBe(true)
+    expect(
+      runtimeRelationshipGuard({ ...associationRelationship(), relationTypeId: undefined }),
+    ).toBe(false)
+    expect(
+      runtimeRelationshipGuard({ ...parentRelationship(), relationTypeId: 'rt-unexpected' }),
+    ).toBe(false)
     expect(
       runtimeRelationshipGuard({ ...parentRelationship(), type: 'married' }),
     ).toBe(false)
@@ -322,138 +369,81 @@ describe('relationship domain boundaries', () => {
 })
 
 describe('validateRelationship', () => {
-  it('rejects a person as their own parent', () => {
-    const issue = validateRelationship(
-      parentRelationship({ fromPersonId: 'person-a', toPersonId: 'person-a' }),
-      [],
-    )
+  it('allows self-relationships and ancestor cycles and surfaces them as info notices instead', () => {
+    const selfParent = parentRelationship({ id: 'self-p', fromPersonId: 'person-a', toPersonId: 'person-a' })
+    const selfPartner = partnerRelationship({ id: 'self-s', fromPersonId: 'person-a', toPersonId: 'person-a' })
+    const selfAssoc = associationRelationship({ id: 'self-a', fromPersonId: 'person-a', toPersonId: 'person-a' })
+    const mentor = relationType()
 
-    expect(issue).toEqual(expect.objectContaining({ severity: 'error', code: 'self-parent' }))
-  })
+    expect(validateRelationship(selfParent, [])).toBeUndefined()
+    expect(validateRelationship(selfPartner, [])).toBeUndefined()
+    expect(validateRelationship(selfAssoc, [], [mentor])).toBeUndefined()
 
-  it('rejects a person as their own partner', () => {
-    const issue = validateRelationship(
-      partnerRelationship({ fromPersonId: 'person-a', toPersonId: 'person-a' }),
-      [],
-    )
-
-    expect(issue).toEqual(expect.objectContaining({ severity: 'error', code: 'self-partner' }))
-  })
-
-  it('rejects a parent edge that closes an ancestor cycle', () => {
-    const existing = [
+    const cycleEdges = [
       parentRelationship({ id: 'r1', fromPersonId: 'p1', toPersonId: 'p2' }),
       parentRelationship({ id: 'r2', fromPersonId: 'p2', toPersonId: 'p3' }),
     ]
+    const closingEdge = parentRelationship({ id: 'r3', fromPersonId: 'p3', toPersonId: 'p1' })
+    expect(validateRelationship(closingEdge, cycleEdges)).toBeUndefined()
+
+    const notices = inspectRelationshipNotices([selfParent, ...cycleEdges, closingEdge])
+    expect(notices).toEqual(expect.arrayContaining([
+      expect.objectContaining({ severity: 'info', code: 'self-relationship', targetId: 'self-p' }),
+      expect.objectContaining({ severity: 'info', code: 'ancestor-cycle' }),
+    ]))
+  })
+
+  it('enforces custom relationTypeId, topology consistency, certainty and tradition limits', () => {
+    const mentor = relationType({ id: 'rt-mentor', topology: 'association', direction: 'directed' })
+    const dualHeir = relationType({ id: 'rt-dual', topology: 'parent', direction: 'directed', name: '兼祧', fromRole: '兼祧父母', toRole: '兼祧子女' })
 
     expect(
       validateRelationship(
-        parentRelationship({ id: 'r3', fromPersonId: 'p3', toPersonId: 'p1' }),
-        existing,
-      ),
-    ).toEqual(expect.objectContaining({ severity: 'error', code: 'ancestor-cycle' }))
-  })
-
-  it('excludes the replaced relationship from ancestor-cycle traversal', () => {
-    const existing = parentRelationship({
-      id: 'r1',
-      fromPersonId: 'person-a',
-      toPersonId: 'person-b',
-    })
-    const candidate = parentRelationship({
-      id: 'r1',
-      fromPersonId: 'person-b',
-      toPersonId: 'person-a',
-    })
-
-    expect(validateRelationship(candidate, [existing])).toBeUndefined()
-  })
-
-  it('still rejects a true ancestor cycle when replacing a relationship', () => {
-    const existing = [
-      parentRelationship({ id: 'r1', fromPersonId: 'person-a', toPersonId: 'person-b' }),
-      parentRelationship({ id: 'r2', fromPersonId: 'person-a', toPersonId: 'person-c' }),
-      parentRelationship({ id: 'r3', fromPersonId: 'person-c', toPersonId: 'person-b' }),
-    ]
-    const candidate = parentRelationship({
-      id: 'r1',
-      fromPersonId: 'person-b',
-      toPersonId: 'person-a',
-    })
-
-    expect(validateRelationship(candidate, existing)).toEqual(
-      expect.objectContaining({ severity: 'error', code: 'ancestor-cycle' }),
-    )
-  })
-
-  it('ignores partner edges during cycle detection and permits non-cycle parent edges', () => {
-    const existing = [
-      parentRelationship({ id: 'r1', fromPersonId: 'p1', toPersonId: 'p2' }),
-      partnerRelationship({
-        id: 'r2',
-        fromPersonId: 'p2',
-        toPersonId: 'p3',
-      }),
-    ]
-
-    expect(
-      validateRelationship(
-        parentRelationship({ id: 'r3', fromPersonId: 'p3', toPersonId: 'p1' }),
-        existing,
-      ),
-    ).toBeUndefined()
-    expect(
-      validateRelationship(
-        parentRelationship({ id: 'r4', fromPersonId: 'p2', toPersonId: 'p4' }),
-        existing,
-      ),
-    ).toBeUndefined()
-  })
-
-  it.each(['guardian', 'step'] as const)(
-    'does not treat a reverse %s relationship as an ancestor cycle',
-    (type) => {
-      const biological = parentRelationship({
-        id: 'lineage-parent',
-        fromPersonId: 'p1',
-        toPersonId: 'p2',
-      })
-
-      expect(
-        validateRelationship(
-          parentRelationship({
-            id: `reverse-${type}`,
-            fromPersonId: 'p2',
-            toPersonId: 'p1',
-            type,
-          }),
-          [biological],
-        ),
-      ).toBeUndefined()
-    },
-  )
-
-  it('ignores existing guardian and step edges while traversing ancestors', () => {
-    const nonLineageEdges = [
-      parentRelationship({ id: 'guardian-edge', fromPersonId: 'p1', toPersonId: 'p2', type: 'guardian' }),
-      parentRelationship({ id: 'step-edge', fromPersonId: 'p2', toPersonId: 'p3', type: 'step' }),
-    ]
-
-    expect(
-      validateRelationship(
-        parentRelationship({ id: 'biological-reverse', fromPersonId: 'p3', toPersonId: 'p1' }),
-        nonLineageEdges,
-      ),
-    ).toBeUndefined()
-  })
-
-  it('still rejects self guardian relationships', () => {
-    expect(
-      validateRelationship(
-        parentRelationship({ fromPersonId: 'person-a', toPersonId: 'person-a', type: 'guardian' }),
+        parentRelationship({ type: 'custom' }),
         [],
+        [mentor, dualHeir],
       ),
-    ).toEqual(expect.objectContaining({ severity: 'error', code: 'self-parent' }))
+    ).toEqual(expect.objectContaining({ severity: 'error', code: 'missing-relation-type' }))
+
+    expect(
+      validateRelationship(
+        parentRelationship({ type: 'biological', relationTypeId: 'rt-dual' }),
+        [],
+        [mentor, dualHeir],
+      ),
+    ).toEqual(expect.objectContaining({ severity: 'error', code: 'unexpected-relation-type' }))
+
+    expect(
+      validateRelationship(
+        associationRelationship({ relationTypeId: 'rt-missing' }),
+        [],
+        [mentor, dualHeir],
+      ),
+    ).toEqual(expect.objectContaining({ severity: 'error', code: 'relation-type-not-found' }))
+
+    expect(
+      validateRelationship(
+        parentRelationship({ type: 'custom', relationTypeId: 'rt-mentor' }),
+        [],
+        [mentor, dualHeir],
+      ),
+    ).toEqual(expect.objectContaining({ severity: 'error', code: 'relation-type-topology-mismatch' }))
+
+    expect(
+      validateRelationship(
+        associationRelationship({ relationTypeId: 'rt-mentor', tradition: '传'.repeat(121) }),
+        [],
+        [mentor],
+      ),
+    ).toEqual(expect.objectContaining({ severity: 'error', code: 'tradition-too-long' }))
+
+    expect(
+      validateRelationship(
+        parentRelationship({ type: 'custom', relationTypeId: 'rt-dual', certainty: 'legendary', tradition: '古希腊神话' }),
+        [],
+        [mentor, dualHeir],
+      ),
+    ).toBeUndefined()
   })
 
   it('warns for an identical directed parent relationship', () => {
@@ -463,6 +453,36 @@ describe('validateRelationship', () => {
     expect(validateRelationship(candidate, [existing])).toEqual(
       expect.objectContaining({ severity: 'warning', code: 'duplicate-relationship' }),
     )
+  })
+
+  it('uses 5-tuple uniqueness and direction-aware symmetric normalization for custom associations', () => {
+    const mentor = relationType({ id: 'rt-mentor', topology: 'association', direction: 'directed' })
+    const rival = relationType({ id: 'rt-rival', topology: 'association', name: '宿敌', direction: 'symmetric', fromRole: '', toRole: '' })
+    const types = [mentor, rival]
+
+    const existingMentor = associationRelationship({ id: 'a1', relationTypeId: 'rt-mentor', fromPersonId: 'p1', toPersonId: 'p2' })
+    const existingRival = associationRelationship({ id: 'a2', relationTypeId: 'rt-rival', fromPersonId: 'p1', toPersonId: 'p2' })
+
+    // Different relationTypeId between same pair is allowed (no duplicate warning)
+    expect(validateRelationship(existingRival, [existingMentor], types)).toBeUndefined()
+
+    // Reversed directed association is distinct
+    expect(
+      validateRelationship(
+        associationRelationship({ id: 'a3', relationTypeId: 'rt-mentor', fromPersonId: 'p2', toPersonId: 'p1' }),
+        [existingMentor],
+        types,
+      ),
+    ).toBeUndefined()
+
+    // Reversed symmetric association IS a duplicate
+    expect(
+      validateRelationship(
+        associationRelationship({ id: 'a4', relationTypeId: 'rt-rival', fromPersonId: 'p2', toPersonId: 'p1' }),
+        [existingRival],
+        types,
+      ),
+    ).toEqual(expect.objectContaining({ severity: 'warning', code: 'duplicate-relationship' }))
   })
 
   it('ignores the edited relationship itself and relationships from other projects', () => {

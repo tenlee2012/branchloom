@@ -3,6 +3,8 @@ import { createPinia } from 'pinia'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import cytoscape from 'cytoscape'
 import { createAppRouter } from '../../app/router'
+import { useNotificationsStore } from '../../app/stores/notifications'
+import { useSessionStore } from '../../app/stores/session'
 import { BrowserPrototypeRepository } from '../../shared/repository/BrowserPrototypeRepository'
 import { branchloomRepositoryKey } from '../../shared/repository/injection'
 import type { BranchloomRepository } from '../../shared/domain/types'
@@ -12,12 +14,15 @@ import { buildKinshipDescriptions } from '../../shared/domain/kinship'
 import { buildVisibleGraph } from './model/buildVisibleGraph'
 import {
   buildFamilyAwarePositions,
+  buildFamilyGraphStylesheet,
+  buildNetworkPositions,
   applyGraphAnnotations,
   buildCytoscapeElements,
   createNodeTapController,
   familyGraphStylesheet,
 } from './composables/useFamilyGraph'
 import FamilyGraph from './components/FamilyGraph.vue'
+import RelationshipResearchPanel from './components/RelationshipResearchPanel.vue'
 import QuickAddRelativeDialog from '../relationships/components/QuickAddRelativeDialog.vue'
 import TreeView from './views/TreeView.vue'
 
@@ -52,16 +57,26 @@ async function mountTree(
   const zoomOut = vi.fn()
   const zoomTo = vi.fn()
   const locate = vi.fn()
+  const pinia = createPinia()
   const wrapper = mount(TreeView, {
     attachTo: document.body,
     props: { warningThreshold },
     global: {
-      plugins: [createPinia(), router],
+      plugins: [pinia, router],
       provide: { [branchloomRepositoryKey as symbol]: repository },
       stubs: {
         FamilyGraph: {
           name: 'FamilyGraph',
-          props: ['graph', 'density', 'selectedPersonId', 'annotations'],
+          props: [
+            'graph',
+            'density',
+            'layoutMode',
+            'displayStyle',
+            'hiddenRelationKeys',
+            'highlightedRelationKey',
+            'selectedPersonId',
+            'annotations',
+          ],
           emits: ['node-click', 'node-double-click', 'canvas-click', 'selected-node-anchor-change', 'zoom-change'],
           template: `<div data-testid="family-graph">
             <button aria-label="选择林晨" @click="$emit('node-click', 'person-lin-chen'); $emit('selected-node-anchor-change', { personId: 'person-lin-chen', x1: 180, x2: 284, y1: 160, y2: 302, canvasWidth: 960, canvasHeight: 640 })">选中林晨</button>
@@ -76,7 +91,7 @@ async function mountTree(
   })
   wrappers.push(wrapper)
   await flushPromises()
-  return { wrapper, router, repository, fit, relayout, zoomIn, zoomOut, zoomTo, locate }
+  return { wrapper, router, repository, pinia, fit, relayout, zoomIn, zoomOut, zoomTo, locate }
 }
 
 describe('TreeView', () => {
@@ -565,16 +580,255 @@ describe('TreeView', () => {
     expect(errored.wrapper.get('[role="alert"]').text()).toContain('关系索引损坏')
   })
 
-  it('explains every supported relationship type in the tree legend', async () => {
+  it('renders a collapsible dynamic legend listing only currently visible edge types', async () => {
     const { wrapper } = await mountTree()
     const legendElement = wrapper.get('[aria-label="关系图例"]')
-    const legend = legendElement.text()
-    for (const label of ['亲生', '收养', '继亲', '监护', '订婚', '婚姻', '事实伴侣', '分居', '离异']) {
-      expect(legend).toContain(label)
-    }
-    expect(legendElement.find('i.married').attributes('aria-hidden')).toBe('true')
-    expect(legendElement.find('i.biological').attributes('aria-hidden')).toBe('true')
-    expect(legendElement.find('i.adoptive').attributes('aria-hidden')).toBe('true')
+    const items = legendElement.findAll('.tree-view__legend-list li')
+    const labels = items.map((item) => item.text())
+    const visibleEdgeLabels = new Set(
+      wrapper.getComponent({ name: 'FamilyGraph' }).props('graph').edges.map((edge: { label: string }) => edge.label),
+    )
+    expect(new Set(labels)).toEqual(visibleEdgeLabels)
+    expect(labels).toContain('亲生')
+    expect(labels).toContain('婚姻')
+    expect(labels).not.toContain('订婚')
+    expect(labels).not.toContain('分居')
+    expect(legendElement.find('svg').attributes('aria-hidden')).toBe('true')
+
+    const toggle = legendElement.get('button[aria-label="收起图例"]')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    await toggle.trigger('click')
+    expect(legendElement.find('.tree-view__legend-list').exists()).toBe(false)
+    expect(legendElement.get('button[aria-label="展开图例"]').attributes('aria-expanded')).toBe('false')
+  })
+
+  it('toggles association overlay, filters by custom relation type, updates legend, and switches canvas layout', async () => {
+    const repository = new BrowserPrototypeRepository({ storage: new MemoryStorage() })
+    const mentorType = await repository.saveRelationType({
+      id: 'rt-tree-mentor',
+      projectId: 'project-demo-family',
+      topology: 'association',
+      name: '师徒',
+      direction: 'directed',
+      fromRole: '师父',
+      toRole: '徒弟',
+      lineStyle: 'dash_dot',
+      colorToken: 'amber',
+      description: '',
+      sortOrder: 10,
+      createdAt: '2026-11-23T00:00:00.000Z',
+      updatedAt: '2026-11-23T00:00:00.000Z',
+    })
+    const rivalType = await repository.saveRelationType({
+      id: 'rt-tree-rival',
+      projectId: 'project-demo-family',
+      topology: 'association',
+      name: '宿敌',
+      direction: 'symmetric',
+      fromRole: '',
+      toRole: '',
+      lineStyle: 'dotted',
+      colorToken: 'red',
+      description: '',
+      sortOrder: 20,
+      createdAt: '2026-11-23T00:00:00.000Z',
+      updatedAt: '2026-11-23T00:00:00.000Z',
+    })
+    await repository.saveRelationship({
+      id: 'rel-tree-mentor',
+      projectId: 'project-demo-family',
+      category: 'association',
+      type: 'custom',
+      relationTypeId: mentorType.id,
+      fromPersonId: 'person-lin-hai',
+      toPersonId: 'person-lin-chen',
+      notes: '',
+      sourceIds: [],
+    })
+    await repository.saveRelationship({
+      id: 'rel-tree-rival',
+      projectId: 'project-demo-family',
+      category: 'association',
+      type: 'custom',
+      relationTypeId: rivalType.id,
+      fromPersonId: 'person-lin-hai',
+      toPersonId: 'person-chen-fang',
+      notes: '',
+      sourceIds: [],
+    })
+
+    const { wrapper } = await mountTree('', 80, repository)
+    const canvas = wrapper.getComponent({ name: 'FamilyGraph' })
+    expect(canvas.props('layoutMode')).toBe('tree')
+    expect(wrapper.get('[aria-label="关系图例"]').text()).toContain('师徒')
+    expect(wrapper.get('[aria-label="关系图例"]').text()).toContain('宿敌')
+    expect(wrapper.find('[data-legend-key="custom:rt-tree-mentor"] polygon').exists()).toBe(true)
+    expect(wrapper.find('[data-legend-key="custom:rt-tree-rival"] polygon').exists()).toBe(false)
+
+    // Filter to a specific association type
+    await wrapper.get('select[name="associationTypeFilter"]').setValue(mentorType.id)
+    expect(wrapper.get('[aria-label="关系图例"]').text()).toContain('师徒')
+    expect(wrapper.get('[aria-label="关系图例"]').text()).not.toContain('宿敌')
+
+    // Hide association layer completely
+    await wrapper.get('button[name="toggleAssociations"]').trigger('click')
+    expect(wrapper.get('[aria-label="关系图例"]').text()).not.toContain('师徒')
+    expect(canvas.props('graph').edges.some((edge: { category: string }) => edge.category === 'association')).toBe(false)
+
+    // Switch layout to network
+    await wrapper.get('button[data-layout="network"]').trigger('click')
+    expect(canvas.props('layoutMode')).toBe('network')
+    expect(wrapper.get('button[data-layout="network"]').attributes('aria-pressed')).toBe('true')
+  })
+
+  it('displays custom relation label, role sentence, certainty, and tradition in RelationshipResearchPanel', async () => {
+    const router = createAppRouter('memory')
+    await router.push('/project/project-demo-family/tree')
+    await router.isReady()
+    const state = createDemoState()
+    const wrapper = mount(RelationshipResearchPanel, {
+      global: { plugins: [createPinia(), router] },
+      props: {
+        projectId: 'project-demo-family',
+        relationship: {
+          id: 'rel-custom-research',
+          projectId: 'project-demo-family',
+          category: 'association',
+          type: 'custom',
+          relationTypeId: 'rt-research-mentor',
+          fromPersonId: 'person-lin-hai',
+          toPersonId: 'person-lin-chen',
+          certainty: 'legendary',
+          tradition: '族谱口传',
+          notes: '授业关系',
+          sourceIds: [],
+        },
+        people: state.people,
+        places: state.places,
+        sources: state.sources,
+        citations: state.citations,
+        relationTypes: [{
+          id: 'rt-research-mentor',
+          projectId: 'project-demo-family',
+          topology: 'association',
+          name: '师徒',
+          direction: 'directed',
+          fromRole: '师父',
+          toRole: '徒弟',
+          lineStyle: 'dash_dot',
+          colorToken: 'amber',
+          description: '',
+          sortOrder: 10,
+          createdAt: '2026-11-23T00:00:00.000Z',
+          updatedAt: '2026-11-23T00:00:00.000Z',
+        }],
+      },
+    })
+    wrappers.push(wrapper)
+    expect(wrapper.text()).toContain('师徒')
+    expect(wrapper.text()).toContain('林海（师父） → 林晨（徒弟）')
+    expect(wrapper.text()).toContain('传说／异说')
+    expect(wrapper.text()).toContain('族谱口传')
+  })
+
+  it('falls back to default atelier/auto displayStyle when project omits displayStyle', async () => {
+    const repository = new BrowserPrototypeRepository({ storage: new MemoryStorage() })
+    const project = await repository.getProject('project-demo-family')
+    expect(project.displayStyle).toBeUndefined()
+
+    const { wrapper, pinia } = await mountTree('', 80, repository)
+    const canvas = wrapper.getComponent({ name: 'FamilyGraph' })
+    expect(canvas.props('displayStyle')).toEqual({ theme: 'atelier', edgeRouting: 'auto' })
+    expect(wrapper.get('[data-theme-option="atelier"]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('[data-routing-option="auto"]').attributes('aria-pressed')).toBe('true')
+    const session = useSessionStore(pinia)
+    expect(session.currentProject?.id).toBe('project-demo-family')
+  })
+
+  it('switches theme and mix-and-match edge routing, persists via repository, and rolls back on failure', async () => {
+    const repository = new BrowserPrototypeRepository({ storage: new MemoryStorage() })
+    const updateProject = vi.spyOn(repository, 'updateProject')
+    const { wrapper, pinia } = await mountTree('', 80, repository)
+    const session = useSessionStore(pinia)
+    const notifications = useNotificationsStore(pinia)
+    const canvas = wrapper.getComponent({ name: 'FamilyGraph' })
+
+    await wrapper.get('summary[aria-label="画布与界面风格"]').trigger('click')
+    await wrapper.get('[data-theme-option="studio"]').trigger('click')
+    await flushPromises()
+
+    expect(updateProject).toHaveBeenLastCalledWith('project-demo-family', {
+      displayStyle: { theme: 'studio', edgeRouting: 'auto' },
+    })
+    expect(canvas.props('displayStyle')).toEqual({ theme: 'studio', edgeRouting: 'auto' })
+    expect(session.currentProject?.displayStyle).toEqual({ theme: 'studio', edgeRouting: 'auto' })
+
+    // Mix and match studio theme with orthogonal routing
+    await wrapper.get('[data-routing-option="orthogonal"]').trigger('click')
+    await flushPromises()
+
+    expect(updateProject).toHaveBeenLastCalledWith('project-demo-family', {
+      displayStyle: { theme: 'studio', edgeRouting: 'orthogonal' },
+    })
+    expect(canvas.props('displayStyle')).toEqual({ theme: 'studio', edgeRouting: 'orthogonal' })
+    expect(session.currentProject?.displayStyle).toEqual({ theme: 'studio', edgeRouting: 'orthogonal' })
+
+    // Switch to obsidian + bezier and verify reload persistence
+    await wrapper.get('[data-theme-option="obsidian"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-routing-option="bezier"]').trigger('click')
+    await flushPromises()
+
+    wrapper.unmount()
+    const reloaded = await mountTree('', 80, repository)
+    expect(reloaded.wrapper.getComponent({ name: 'FamilyGraph' }).props('displayStyle')).toEqual({
+      theme: 'obsidian',
+      edgeRouting: 'bezier',
+    })
+
+    // Failure rollback check
+    const reloadedSession = useSessionStore(reloaded.pinia)
+    const reloadedNotifications = useNotificationsStore(reloaded.pinia)
+    vi.spyOn(repository, 'updateProject').mockRejectedValueOnce(new Error('风格保存失败'))
+    await reloaded.wrapper.get('[data-theme-option="atelier"]').trigger('click')
+    await flushPromises()
+
+    expect(reloaded.wrapper.getComponent({ name: 'FamilyGraph' }).props('displayStyle')).toEqual({
+      theme: 'obsidian',
+      edgeRouting: 'bezier',
+    })
+    expect(reloadedSession.currentProject?.displayStyle).toEqual({
+      theme: 'obsidian',
+      edgeRouting: 'bezier',
+    })
+    expect(reloadedNotifications.notifications.at(-1)?.tone).toBe('danger')
+  })
+
+  it('filters and highlights relation types interactively from the floating legend', async () => {
+    const { wrapper } = await mountTree()
+    const canvas = wrapper.getComponent({ name: 'FamilyGraph' })
+    const bioButton = wrapper.get('[data-legend-key="builtin:biological"] button.tree-view__legend-item')
+    const marriedButton = wrapper.get('[data-legend-key="builtin:married"] button.tree-view__legend-item')
+
+    expect(bioButton.attributes('aria-pressed')).toBe('true')
+    expect((canvas.props('hiddenRelationKeys') as ReadonlySet<string>).size).toBe(0)
+
+    await bioButton.trigger('click')
+    expect(bioButton.attributes('aria-pressed')).toBe('false')
+    expect(bioButton.classes()).toContain('is-hidden')
+    expect((canvas.props('hiddenRelationKeys') as ReadonlySet<string>).has('builtin:biological')).toBe(true)
+
+    await marriedButton.trigger('mouseenter')
+    expect(canvas.props('highlightedRelationKey')).toBe('builtin:married')
+    expect(marriedButton.classes()).toContain('is-highlighted')
+
+    await marriedButton.trigger('mouseleave')
+    expect(canvas.props('highlightedRelationKey')).toBe('')
+
+    await wrapper.get('button[aria-label="重置图例筛选"]').trigger('click')
+    expect(bioButton.attributes('aria-pressed')).toBe('true')
+    expect(bioButton.classes()).not.toContain('is-hidden')
+    expect((canvas.props('hiddenRelationKeys') as ReadonlySet<string>).size).toBe(0)
   })
 })
 
@@ -966,5 +1220,41 @@ describe('Cytoscape graph presentation', () => {
     await vi.runAllTimersAsync()
     expect(onClick).not.toHaveBeenCalledWith('person-d')
     vi.useRealTimers()
+  })
+
+  it('uses theme-aware edge routing, dash patterns, color tokens, directed arrows, self-loop styling, and deterministic network positions', () => {
+    const baseEdgeRule = familyGraphStylesheet.find(({ selector }) => selector === 'edge')
+    expect(baseEdgeRule?.style).toMatchObject({
+      'curve-style': 'round-taxi',
+      'control-point-step-size': 44,
+    })
+    const studioStylesheet = buildFamilyGraphStylesheet({ theme: 'studio', edgeRouting: 'auto' })
+    expect(studioStylesheet.find(({ selector }) => selector === 'edge')?.style).toMatchObject({
+      'curve-style': 'bezier',
+      'control-point-step-size': 44,
+    })
+    expect(familyGraphStylesheet.find(({ selector }) => selector === 'edge[showArrow = "yes"]')?.style)
+      .toMatchObject({ 'target-arrow-shape': 'triangle' })
+    expect(familyGraphStylesheet.find(({ selector }) => selector === 'edge:loop')?.style)
+      .toMatchObject({ 'curve-style': 'bezier', 'loop-direction': '-45deg' })
+    expect(familyGraphStylesheet.find(({ selector }) => selector === 'edge[type = "custom"][relationLineStyle = "dash_dot"]')?.style)
+      .toMatchObject({ 'line-style': 'dashed', 'line-dash-pattern': [6, 2, 1, 2] })
+    expect(familyGraphStylesheet.find(({ selector }) => selector === 'edge[type = "custom"][colorToken = "amber"]')?.style)
+      .toMatchObject({ 'line-color': '#B45309', 'target-arrow-color': '#B45309' })
+
+    const graph = buildVisibleGraph(createDemoState(), {
+      centerPersonId: 'person-lin-hai', mode: 'combined', generationsUp: 2, generationsDown: 2,
+      collapsedPersonIds: new Set(),
+    })
+    const networkElements = buildCytoscapeElements(graph, {
+      avatars: false, dates: false, places: false, relationships: true,
+    }, 'network')
+    expect(networkElements.some(({ group, data }) => group === 'nodes' && data?.junction === 'yes')).toBe(false)
+
+    const posA = buildNetworkPositions(graph)
+    const posB = buildNetworkPositions({ ...graph, nodes: [...graph.nodes].reverse(), edges: [...graph.edges].reverse() })
+    expect([...posA.entries()].sort()).toEqual([...posB.entries()].sort())
+    const uniqueCoords = new Set([...posA.values()].map(({ x, y }) => `${x},${y}`))
+    expect(uniqueCoords.size).toBe(graph.nodes.length)
   })
 })

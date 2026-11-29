@@ -12,8 +12,12 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::core::error::{CoreError, CoreResult};
+use crate::core::relation_type::{
+    is_relationship_symmetric, normalize_and_validate_relation_type, normalize_relation_type_name,
+    RelationType, RelationshipCertainty, MAX_RELATIONSHIP_TRADITION_CHARS,
+};
 
-pub const PROJECT_FORMAT_VERSION: &str = "1.1.0";
+pub const PROJECT_FORMAT_VERSION: &str = "1.2.0";
 pub const ARCHIVE_EXTENSION: &str = "blp";
 const MANIFEST_PATH: &str = "branchloom.jsonld";
 const PROJECT_PATH: &str = "project.jsonld";
@@ -21,13 +25,22 @@ const CONTEXT_PATH: &str = "context/branchloom-v1.jsonld";
 const CONTEXT_URI: &str = "https://branchloom.app/context/v1";
 const MAX_ARCHIVE_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ARCHIVE_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const SUPPORTED_REQUIRED_FEATURES: &[&str] = &[
+    "core",
+    "organizations",
+    "careers",
+    "person-titles",
+    "git-lfs-media",
+    "relation-types",
+];
 
-pub const PROJECT_COLLECTIONS: [(&str, &str, &str); 12] = [
+pub const PROJECT_COLLECTIONS: [(&str, &str, &str); 13] = [
     ("people", "people", "Person"),
     ("organizations", "organizations", "Organization"),
     ("careers", "careers", "Career"),
     ("personTitles", "person-titles", "PersonTitle"),
     ("relationships", "relationships", "Relationship"),
+    ("relationTypes", "relation-types", "RelationType"),
     ("events", "events", "Event"),
     ("places", "places", "Place"),
     ("sources", "sources", "Source"),
@@ -60,8 +73,11 @@ impl ProjectData {
 
     pub fn validate(&self) -> CoreResult<()> {
         crate::publication::plan::validate_plans(self.project.get("publicationPlans"))?;
+        crate::core::project::validate_display_style(self.project.get("displayStyle"))?;
         let project_id = self.project_id()?;
         validate_identifier(project_id, "project id")?;
+        let mut relation_types_by_id = BTreeMap::new();
+        let mut relation_type_names = BTreeSet::new();
         for (collection, _, _) in PROJECT_COLLECTIONS {
             let entities = self.collections.get(collection).ok_or_else(|| {
                 CoreError::Validation(format!("project collection is missing: {collection}"))
@@ -83,9 +99,237 @@ impl ProjectData {
                         "{collection}/{id} belongs to a different project"
                     )));
                 }
+                if collection == "relationTypes" {
+                    let mut relation_type: RelationType = serde_json::from_value(entity.clone())?;
+                    normalize_and_validate_relation_type(&mut relation_type)?;
+                    let normalized = normalize_relation_type_name(&relation_type.name);
+                    if !relation_type_names.insert((relation_type.topology, normalized)) {
+                        return Err(CoreError::Validation(format!(
+                            "duplicate relation type name for topology {}: {}",
+                            relation_type.topology.as_str(),
+                            relation_type.name
+                        )));
+                    }
+                    relation_types_by_id.insert(id.to_owned(), relation_type.topology);
+                }
+            }
+        }
+        if let Some(relationships) = self.collections.get("relationships") {
+            for relationship in relationships {
+                let category = relationship
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let kind = relationship
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if category == "association" && kind != "custom" {
+                    return Err(CoreError::Validation(
+                        "relationship.type must be custom when category is association".to_owned(),
+                    ));
+                }
+                if !category.is_empty() && !matches!(category, "parent" | "partner" | "association")
+                {
+                    return Err(CoreError::Validation(format!(
+                        "invalid relationship.category: {category}"
+                    )));
+                }
+                if !kind.is_empty() {
+                    let valid_kind = match category {
+                        "parent" => matches!(
+                            kind,
+                            "biological" | "adoptive" | "step" | "guardian" | "custom"
+                        ),
+                        "partner" => matches!(
+                            kind,
+                            "engaged" | "married" | "partner" | "separated" | "divorced" | "custom"
+                        ),
+                        "association" => kind == "custom",
+                        _ => true,
+                    };
+                    if !valid_kind {
+                        return Err(CoreError::Validation(format!(
+                            "invalid relationship.type '{kind}' for category '{category}'"
+                        )));
+                    }
+                }
+                if let Some(certainty) = relationship.get("certainty") {
+                    let Some(certainty) = certainty.as_str() else {
+                        return Err(CoreError::Validation(
+                            "relationship.certainty must be a string".to_owned(),
+                        ));
+                    };
+                    if RelationshipCertainty::parse(certainty).is_none() {
+                        return Err(CoreError::Validation(format!(
+                            "invalid relationship.certainty: {certainty}"
+                        )));
+                    }
+                }
+                if let Some(tradition) = relationship.get("tradition") {
+                    let Some(tradition) = tradition.as_str() else {
+                        return Err(CoreError::Validation(
+                            "relationship.tradition must be a string".to_owned(),
+                        ));
+                    };
+                    if tradition.chars().count() > MAX_RELATIONSHIP_TRADITION_CHARS {
+                        return Err(CoreError::Validation(format!(
+                            "relationship.tradition must be at most {MAX_RELATIONSHIP_TRADITION_CHARS} characters"
+                        )));
+                    }
+                }
+                if kind == "custom" {
+                    let rt_id = required_string(relationship, "relationTypeId")?;
+                    let topology = relation_types_by_id.get(rt_id).ok_or_else(|| {
+                        CoreError::Validation(format!(
+                            "relationship references missing relationType: {rt_id}"
+                        ))
+                    })?;
+                    if topology.as_str() != category {
+                        return Err(CoreError::Validation(format!(
+                            "relationship category {category} does not match relationType topology {}",
+                            topology.as_str()
+                        )));
+                    }
+                } else if relationship
+                    .get("relationTypeId")
+                    .is_some_and(|value| !value.is_null())
+                {
+                    return Err(CoreError::Validation(
+                        "relationship.relationTypeId is only allowed when type is custom"
+                            .to_owned(),
+                    ));
+                }
             }
         }
         Ok(())
+    }
+
+    pub fn remap_for_copy(&mut self, custom_name: Option<&str>) -> CoreResult<String> {
+        self.validate()?;
+        let old_project_id = self.project_id()?.to_owned();
+        let new_project_id = Uuid::new_v4().to_string();
+        let mut id_map = BTreeMap::new();
+        id_map.insert(old_project_id, new_project_id.clone());
+
+        if let Some(plans) = self
+            .project
+            .get("publicationPlans")
+            .and_then(Value::as_array)
+        {
+            for plan in plans {
+                if let Some(id) = plan.get("id").and_then(Value::as_str) {
+                    id_map
+                        .entry(id.to_owned())
+                        .or_insert_with(|| Uuid::new_v4().to_string());
+                }
+            }
+        }
+        for (collection, _, _) in PROJECT_COLLECTIONS {
+            if let Some(entities) = self.collections.get(collection) {
+                for entity in entities {
+                    let id = required_string(entity, "id")?;
+                    id_map
+                        .entry(id.to_owned())
+                        .or_insert_with(|| Uuid::new_v4().to_string());
+                }
+            }
+        }
+
+        remap_json_ids(&mut self.project, &id_map);
+        for entities in self.collections.values_mut() {
+            for entity in entities {
+                remap_json_ids(entity, &id_map);
+            }
+        }
+
+        let relation_types_by_id: BTreeMap<String, RelationType> = self
+            .collections
+            .get("relationTypes")
+            .into_iter()
+            .flatten()
+            .filter_map(|item| serde_json::from_value::<RelationType>(item.clone()).ok())
+            .map(|rt| (rt.id.clone(), rt))
+            .collect();
+        if let Some(relationships) = self.collections.get_mut("relationships") {
+            for relationship in relationships {
+                let category = relationship
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let relation_type = relationship
+                    .get("relationTypeId")
+                    .and_then(Value::as_str)
+                    .and_then(|id| relation_types_by_id.get(id));
+                if is_relationship_symmetric(category, relation_type) {
+                    if let Some(object) = relationship.as_object_mut() {
+                        let from = object
+                            .get("fromPersonId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let to = object
+                            .get("toPersonId")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        if let (Some(from), Some(to)) = (from, to) {
+                            if from > to {
+                                object.insert("fromPersonId".to_owned(), Value::String(to));
+                                object.insert("toPersonId".to_owned(), Value::String(from));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(project_object) = self.project.as_object_mut() {
+            let trimmed_custom = custom_name.map(str::trim).filter(|name| !name.is_empty());
+            if let Some(name) = trimmed_custom {
+                project_object.insert("name".to_owned(), Value::String(name.to_owned()));
+            }
+            project_object.remove("lastBackupAt");
+            project_object.remove("githubSync");
+            project_object.insert("backupSchedule".to_owned(), Value::String("off".to_owned()));
+        }
+
+        self.validate()?;
+        Ok(new_project_id)
+    }
+}
+
+fn remap_json_ids(value: &mut Value, id_map: &BTreeMap<String, String>) {
+    match value {
+        Value::String(text) => {
+            if let Some(replacement) = id_map.get(text.as_str()) {
+                *text = replacement.clone();
+            } else if let Some(bare) = text.strip_prefix("urn:uuid:") {
+                if let Some(replacement) = id_map.get(bare) {
+                    *text = format!("urn:uuid:{replacement}");
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                remap_json_ids(item, id_map);
+            }
+        }
+        Value::Object(map) => {
+            let entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
+            for (key, mut item) in entries {
+                let next_key = id_map
+                    .get(&key)
+                    .cloned()
+                    .or_else(|| {
+                        key.strip_prefix("urn:uuid:")
+                            .and_then(|bare| id_map.get(bare))
+                            .map(|replacement| format!("urn:uuid:{replacement}"))
+                    })
+                    .unwrap_or(key);
+                remap_json_ids(&mut item, id_map);
+                map.insert(next_key, item);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -184,6 +428,11 @@ impl ProjectTree {
         Self::new(files)
     }
 
+    pub fn format_version(&self) -> CoreResult<String> {
+        let manifest: ProjectManifest = serde_json::from_slice(self.required_file(MANIFEST_PATH)?)?;
+        Ok(manifest.format_version)
+    }
+
     pub fn parse_project_data(&self) -> CoreResult<ProjectData> {
         self.validate_manifest()?;
         let manifest: ProjectManifest = serde_json::from_slice(self.required_file(MANIFEST_PATH)?)?;
@@ -231,11 +480,21 @@ impl ProjectTree {
 
     pub fn validate_manifest(&self) -> CoreResult<()> {
         let manifest: ProjectManifest = serde_json::from_slice(self.required_file(MANIFEST_PATH)?)?;
-        if manifest.format_version != PROJECT_FORMAT_VERSION && manifest.format_version != "1.0.0" {
+        if !matches!(
+            manifest.format_version.as_str(),
+            "1.0.0" | "1.1.0" | "1.2.0"
+        ) {
             return Err(CoreError::Validation(format!(
                 "unsupported project format version: {}",
                 manifest.format_version
             )));
+        }
+        for feature in &manifest.required_features {
+            if !SUPPORTED_REQUIRED_FEATURES.contains(&feature.as_str()) {
+                return Err(CoreError::Validation(format!(
+                    "unsupported required project feature: {feature}"
+                )));
+            }
         }
         if manifest.context != CONTEXT_URI
             || manifest.entity_type != "BranchloomRepository"
@@ -350,7 +609,11 @@ impl ProjectTree {
     }
 
     pub fn read_archive(source: &Path) -> CoreResult<Self> {
-        if source.extension().and_then(|value| value.to_str()) != Some(ARCHIVE_EXTENSION) {
+        let valid_ext = source
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(ARCHIVE_EXTENSION));
+        if !valid_ext {
             return Err(CoreError::Validation(format!(
                 "project archive must use .{ARCHIVE_EXTENSION}"
             )));
@@ -522,6 +785,8 @@ struct ProjectManifest {
     entity_type: String,
     format_version: String,
     project_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    required_features: Vec<String>,
     files: BTreeMap<String, String>,
 }
 
@@ -533,6 +798,7 @@ impl ProjectManifest {
             entity_type: "BranchloomRepository".to_owned(),
             format_version: PROJECT_FORMAT_VERSION.to_owned(),
             project_id,
+            required_features: vec!["relation-types".to_owned()],
             files,
         }
     }
@@ -935,6 +1201,187 @@ mod tests {
         writer.finish().expect("finish archive");
 
         assert!(ProjectTree::read_archive(&archive).is_err());
+    }
+
+    #[test]
+    fn reads_legacy_1_0_and_1_1_archives_and_exports_1_2_with_relation_types() {
+        let directory = tempdir().expect("temporary directory");
+        let attachments_root = directory.path().join("attachments");
+        fs::create_dir_all(attachments_root.join("project-test")).expect("attachments dir");
+        let attachment_bytes = b"family photo";
+        let attachment_hash = sha256_hex(attachment_bytes);
+        fs::write(
+            attachments_root.join("project-test").join(&attachment_hash),
+            attachment_bytes,
+        )
+        .expect("write attachment");
+
+        // Build 1.0.0 and 1.1.0 trees without requiredFeatures or relation-types directory.
+        let base_data = test_project_data(&attachment_hash);
+        let tree_12 =
+            ProjectTree::from_project_data(&base_data, &attachments_root).expect("1.2 tree");
+        let manifest_12: Value =
+            serde_json::from_slice(tree_12.files().get(MANIFEST_PATH).expect("manifest"))
+                .expect("parse 1.2 manifest");
+        assert_eq!(manifest_12["formatVersion"], "1.2.0");
+        assert_eq!(manifest_12["requiredFeatures"], json!(["relation-types"]));
+
+        for legacy_version in ["1.0.0", "1.1.0"] {
+            let mut legacy_files = tree_12.files().clone();
+            let mut manifest: Value =
+                serde_json::from_slice(legacy_files.get(MANIFEST_PATH).expect("manifest"))
+                    .expect("parse manifest");
+            manifest["formatVersion"] = json!(legacy_version);
+            manifest.as_object_mut().unwrap().remove("requiredFeatures");
+            legacy_files.insert(
+                MANIFEST_PATH.to_owned(),
+                canonical_pretty_json(&manifest).expect("manifest bytes"),
+            );
+            let legacy_tree = ProjectTree::new(legacy_files).expect("legacy tree");
+            let archive_path = directory
+                .path()
+                .join(format!("legacy-{legacy_version}.blp"));
+            legacy_tree
+                .write_archive(&archive_path)
+                .expect("write legacy archive");
+            let parsed = ProjectTree::read_archive(&archive_path)
+                .expect("read legacy archive")
+                .parse_project_data()
+                .expect("parse legacy data");
+            assert!(parsed.collections["relationTypes"].is_empty());
+            assert_eq!(parsed.collections["people"].len(), 1);
+        }
+
+        // Now add a custom RelationType + association Relationship and roundtrip as 1.2.0.
+        let mut rich = base_data;
+        rich.collections.get_mut("people").unwrap().push(json!({
+            "id": "person-two",
+            "projectId": "project-test",
+            "names": ["Bob"],
+            "updatedAt": "2026-01-01T00:00:00Z"
+        }));
+        rich.collections
+            .get_mut("relationTypes")
+            .unwrap()
+            .push(json!({
+                "id": "rt-mentor",
+                "projectId": "project-test",
+                "topology": "association",
+                "name": "师徒",
+                "direction": "directed",
+                "fromRole": "师父",
+                "toRole": "徒弟",
+                "lineStyle": "dash_dot",
+                "colorToken": "amber",
+                "description": "传道授业",
+                "sortOrder": 10,
+                "createdAt": "2026-11-23T15:00:00.000Z",
+                "updatedAt": "2026-11-23T15:00:00.000Z"
+            }));
+        rich.collections
+            .get_mut("relationships")
+            .unwrap()
+            .push(json!({
+                "id": "rel-mentor",
+                "projectId": "project-test",
+                "fromPersonId": "person-test",
+                "toPersonId": "person-two",
+                "category": "association",
+                "type": "custom",
+                "relationTypeId": "rt-mentor",
+                "certainty": "legendary",
+                "tradition": "古希腊传统",
+                "notes": "",
+                "sourceIds": []
+            }));
+
+        let tree = ProjectTree::from_project_data(&rich, &attachments_root).expect("export 1.2");
+        assert!(tree
+            .files()
+            .contains_key("data/relation-types/rt/rt-mentor.jsonld"));
+        let rt_doc: Value = serde_json::from_slice(
+            tree.files()
+                .get("data/relation-types/rt/rt-mentor.jsonld")
+                .expect("rt file"),
+        )
+        .expect("parse rt jsonld");
+        assert_eq!(rt_doc["@type"], "RelationType");
+        let archive_12 = directory.path().join("v12.blp");
+        tree.write_archive(&archive_12).expect("write 1.2 archive");
+        let roundtripped = ProjectTree::read_archive(&archive_12)
+            .expect("read 1.2 archive")
+            .parse_project_data()
+            .expect("parse 1.2 data");
+        assert_eq!(roundtripped, rich);
+
+        // Project displayStyle round-trips through .blp export/import and rejects invalid values.
+        let mut styled = rich.clone();
+        styled.project["displayStyle"] = json!({
+            "theme": "obsidian",
+            "edgeRouting": "bezier"
+        });
+        let styled_tree =
+            ProjectTree::from_project_data(&styled, &attachments_root).expect("styled 1.2 tree");
+        let styled_archive = directory.path().join("styled-v12.blp");
+        styled_tree
+            .write_archive(&styled_archive)
+            .expect("write styled archive");
+        let styled_roundtrip = ProjectTree::read_archive(&styled_archive)
+            .expect("read styled archive")
+            .parse_project_data()
+            .expect("parse styled data");
+        assert_eq!(
+            styled_roundtrip.project["displayStyle"],
+            json!({ "theme": "obsidian", "edgeRouting": "bezier" })
+        );
+
+        let mut bad_style = styled.clone();
+        bad_style.project["displayStyle"] = json!({ "theme": "neon" });
+        assert!(matches!(
+            bad_style.validate(),
+            Err(CoreError::Validation(msg)) if msg.contains("displayStyle.theme")
+        ));
+        bad_style.project["displayStyle"] = json!({ "theme": "atelier", "edgeRouting": "zig" });
+        assert!(matches!(
+            bad_style.validate(),
+            Err(CoreError::Validation(msg)) if msg.contains("displayStyle.edgeRouting")
+        ));
+
+        // Reject unknown requiredFeatures.
+        let mut unknown_files = tree.files().clone();
+        let mut bad_manifest: Value =
+            serde_json::from_slice(unknown_files.get(MANIFEST_PATH).expect("manifest")).unwrap();
+        bad_manifest["requiredFeatures"] = json!(["relation-types", "future-feature"]);
+        unknown_files.insert(
+            MANIFEST_PATH.to_owned(),
+            canonical_pretty_json(&bad_manifest).unwrap(),
+        );
+        let bad_tree = ProjectTree::new(unknown_files).expect("tree");
+        assert!(matches!(
+            bad_tree.validate_manifest(),
+            Err(CoreError::Validation(msg)) if msg.contains("future-feature")
+        ));
+
+        // Reject crafted association relationship with non-custom type (and mismatched category/type).
+        let mut bad_assoc = roundtripped.clone();
+        bad_assoc
+            .collections
+            .get_mut("relationships")
+            .unwrap()
+            .push(json!({
+                "id": "rel-bad-assoc",
+                "projectId": "project-test",
+                "fromPersonId": "person-test",
+                "toPersonId": "person-two",
+                "category": "association",
+                "type": "married",
+                "notes": "",
+                "sourceIds": []
+            }));
+        assert!(matches!(
+            bad_assoc.validate(),
+            Err(CoreError::Validation(msg)) if msg.contains("must be custom when category is association")
+        ));
     }
 
     fn test_project_data(attachment_hash: &str) -> ProjectData {

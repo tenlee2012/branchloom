@@ -1,22 +1,40 @@
 import { t } from '../i18n'
+import {
+  RELATIONSHIP_CERTAINTIES,
+  RELATIONSHIP_TRADITION_MAX_LENGTH,
+} from './relationTypes'
 import type {
+  BuiltinParentRelation,
+  BuiltinPartnerRelation,
   DataIssue,
   GenealogyDate,
   ParentRelation,
-  ParentRelationship,
   PartnerRelation,
+  RelationType,
   Relationship,
+  RelationshipCertainty,
+  UUID,
 } from './types'
 
-const PARENT_RELATIONS = new Set<ParentRelation>(['biological', 'adoptive', 'step', 'guardian'])
-const PARTNER_RELATIONS = new Set<PartnerRelation>([
+const BUILTIN_PARENT_RELATIONS = new Set<BuiltinParentRelation>(['biological', 'adoptive', 'step', 'guardian'])
+const PARENT_RELATIONS = new Set<ParentRelation>(['biological', 'adoptive', 'step', 'guardian', 'custom'])
+const BUILTIN_PARTNER_RELATIONS = new Set<BuiltinPartnerRelation>([
   'engaged',
   'married',
   'partner',
   'separated',
   'divorced',
 ])
+const PARTNER_RELATIONS = new Set<PartnerRelation>([
+  'engaged',
+  'married',
+  'partner',
+  'separated',
+  'divorced',
+  'custom',
+])
 const LINEAGE_RELATIONS = new Set<ParentRelation>(['biological', 'adoptive'])
+const CERTAINTY_VALUES = new Set<RelationshipCertainty>(RELATIONSHIP_CERTAINTIES)
 const DATE_PRECISIONS = new Set<GenealogyDate['precision']>([
   'exact',
   'about',
@@ -41,6 +59,14 @@ function isGenealogyDate(value: unknown): value is GenealogyDate {
   )
 }
 
+export function isBuiltinParentRelation(type: string): type is BuiltinParentRelation {
+  return BUILTIN_PARENT_RELATIONS.has(type as BuiltinParentRelation)
+}
+
+export function isBuiltinPartnerRelation(type: string): type is BuiltinPartnerRelation {
+  return BUILTIN_PARTNER_RELATIONS.has(type as BuiltinPartnerRelation)
+}
+
 export function isRelationship(value: unknown): value is Relationship {
   if (!isRecord(value)) return false
   const hasValidBase =
@@ -53,12 +79,58 @@ export function isRelationship(value: unknown): value is Relationship {
     value.sourceIds.every((sourceId) => typeof sourceId === 'string') &&
     (value.start === undefined || isGenealogyDate(value.start)) &&
     (value.end === undefined || isGenealogyDate(value.end)) &&
-    (value.placeId === undefined || typeof value.placeId === 'string')
+    (value.placeId === undefined || typeof value.placeId === 'string') &&
+    (value.relationTypeId === undefined || typeof value.relationTypeId === 'string') &&
+    (value.certainty === undefined || (typeof value.certainty === 'string' && CERTAINTY_VALUES.has(value.certainty as RelationshipCertainty))) &&
+    (value.tradition === undefined || typeof value.tradition === 'string')
   if (!hasValidBase || typeof value.type !== 'string') return false
+
+  const isCustom = value.type === 'custom'
+  if (isCustom && (typeof value.relationTypeId !== 'string' || !value.relationTypeId.trim())) return false
+  if (!isCustom && value.relationTypeId !== undefined) return false
 
   if (value.category === 'parent') return PARENT_RELATIONS.has(value.type as ParentRelation)
   if (value.category === 'partner') return PARTNER_RELATIONS.has(value.type as PartnerRelation)
+  if (value.category === 'association') return value.type === 'custom'
   return false
+}
+
+function relationTypeMap(relationTypes?: readonly RelationType[] | ReadonlyMap<UUID, RelationType>): ReadonlyMap<UUID, RelationType> | undefined {
+  if (!relationTypes) return undefined
+  if (relationTypes instanceof Map) return relationTypes
+  return new Map((relationTypes as readonly RelationType[]).map((item) => [item.id, item]))
+}
+
+export function isSymmetricRelationship(
+  relationship: Pick<Relationship, 'category' | 'relationTypeId'>,
+  relationTypes?: readonly RelationType[] | ReadonlyMap<UUID, RelationType>,
+): boolean {
+  if (relationship.category === 'partner') return true
+  if (relationship.category === 'parent') return false
+  if (!relationship.relationTypeId) return false
+  const lookup = relationTypeMap(relationTypes)
+  return lookup?.get(relationship.relationTypeId)?.direction === 'symmetric'
+}
+
+export function normalizeRelationshipEndpoints<T extends Pick<Relationship, 'category' | 'relationTypeId' | 'fromPersonId' | 'toPersonId'>>(
+  relationship: T,
+  relationTypes?: readonly RelationType[] | ReadonlyMap<UUID, RelationType>,
+): T {
+  if (!isSymmetricRelationship(relationship, relationTypes)) return relationship
+  if (relationship.fromPersonId.localeCompare(relationship.toPersonId) <= 0) return relationship
+  return {
+    ...relationship,
+    fromPersonId: relationship.toPersonId,
+    toPersonId: relationship.fromPersonId,
+  }
+}
+
+export function relationshipUniquenessKey(
+  relationship: Pick<Relationship, 'category' | 'type' | 'relationTypeId' | 'fromPersonId' | 'toPersonId'>,
+  relationTypes?: readonly RelationType[] | ReadonlyMap<UUID, RelationType>,
+): string {
+  const normalized = normalizeRelationshipEndpoints(relationship, relationTypes)
+  return `${normalized.category}\0${normalized.type}\0${normalized.relationTypeId ?? ''}\0${normalized.fromPersonId}\0${normalized.toPersonId}`
 }
 
 function relationshipIssue(
@@ -66,6 +138,7 @@ function relationshipIssue(
   severity: DataIssue['severity'],
   code: string,
   message: string,
+  origin?: DataIssue['origin'],
 ): DataIssue {
   return {
     id: `issue-${relationship.id}-${code}`,
@@ -74,77 +147,114 @@ function relationshipIssue(
     message,
     targetType: 'relationship',
     targetId: relationship.id,
+    ...(origin ? { origin } : {}),
   }
 }
 
-function isDuplicate(candidate: Relationship, existing: Relationship): boolean {
+function isDuplicate(
+  candidate: Relationship,
+  existing: Relationship,
+  lookup?: ReadonlyMap<UUID, RelationType>,
+): boolean {
   if (candidate.id === existing.id || candidate.projectId !== existing.projectId) return false
-
-  if (candidate.category === 'parent') {
-    return (
-      existing.category === 'parent' &&
-      candidate.type === existing.type &&
-      candidate.fromPersonId === existing.fromPersonId &&
-      candidate.toPersonId === existing.toPersonId
-    )
-  }
-
-  return (
-    existing.category === 'partner' &&
-    candidate.type === existing.type &&
-    ((candidate.fromPersonId === existing.fromPersonId &&
-      candidate.toPersonId === existing.toPersonId) ||
-      (candidate.fromPersonId === existing.toPersonId &&
-        candidate.toPersonId === existing.fromPersonId))
-  )
+  return relationshipUniquenessKey(candidate, lookup) === relationshipUniquenessKey(existing, lookup)
 }
 
-function closesAncestorCycle(candidate: ParentRelationship, existing: Relationship[]): boolean {
-  if (!LINEAGE_RELATIONS.has(candidate.type)) return false
-
-  const childrenByParent = new Map<string, string[]>()
-  for (const relationship of existing) {
-    if (
-      relationship.id === candidate.id ||
-      relationship.projectId !== candidate.projectId ||
-      relationship.category !== 'parent' ||
-      !LINEAGE_RELATIONS.has(relationship.type)
-    ) {
-      continue
-    }
-    const children = childrenByParent.get(relationship.fromPersonId) ?? []
-    children.push(relationship.toPersonId)
-    childrenByParent.set(relationship.fromPersonId, children)
-  }
-
-  const pending = [candidate.toPersonId]
-  const visited = new Set<string>()
-  for (let cursor = 0; cursor < pending.length; cursor += 1) {
-    const personId = pending[cursor]!
-    if (personId === candidate.fromPersonId) return true
-    if (visited.has(personId)) continue
-    visited.add(personId)
-    pending.push(...(childrenByParent.get(personId) ?? []))
-  }
-
-  return false
-}
-
+/**
+ * Validate a relationship candidate against core structural rules.
+ * Consistent with branchloom-core: self-relationships and kinship cycles are allowed
+ * (surfaced as info notices during project inspection rather than blocked).
+ */
 export function validateRelationship(
   candidate: Relationship,
-  existing: Relationship[],
+  existing: readonly Relationship[],
+  relationTypes?: readonly RelationType[] | ReadonlyMap<UUID, RelationType>,
 ): DataIssue | undefined {
-  if (candidate.fromPersonId === candidate.toPersonId) {
-    const isParent = candidate.category === 'parent'
+  const lookup = relationTypeMap(relationTypes)
+
+  if (candidate.category === 'association' && candidate.type !== 'custom') {
     return relationshipIssue(
       candidate,
       'error',
-      isParent ? 'self-parent' : 'self-partner',
-      isParent ? t('人物不能成为自己的父母或监护人。') : t('人物不能成为自己的伴侣。'),
+      'invalid-association-type',
+      t('关联关系必须使用自定义关系类型。'),
     )
   }
 
-  if (existing.some((relationship) => isDuplicate(candidate, relationship))) {
+  if (candidate.category === 'parent' && !PARENT_RELATIONS.has(candidate.type)) {
+    return relationshipIssue(
+      candidate,
+      'error',
+      'invalid-parent-type',
+      t('无效的亲子关系类型。'),
+    )
+  }
+
+  if (candidate.category === 'partner' && !PARTNER_RELATIONS.has(candidate.type)) {
+    return relationshipIssue(
+      candidate,
+      'error',
+      'invalid-partner-type',
+      t('无效的伴侣关系类型。'),
+    )
+  }
+
+  if (candidate.type === 'custom') {
+    if (!candidate.relationTypeId || !candidate.relationTypeId.trim()) {
+      return relationshipIssue(
+        candidate,
+        'error',
+        'missing-relation-type',
+        t('自定义关系必须指定有效的关系类型。'),
+      )
+    }
+    if (lookup) {
+      const relationType = lookup.get(candidate.relationTypeId)
+      if (!relationType || relationType.projectId !== candidate.projectId) {
+        return relationshipIssue(
+          candidate,
+          'error',
+          'relation-type-not-found',
+          t('所引用的关系类型不存在于当前项目中。'),
+        )
+      }
+      if (relationType.topology !== candidate.category) {
+        return relationshipIssue(
+          candidate,
+          'error',
+          'relation-type-topology-mismatch',
+          t('关系分类与所选关系类型的拓扑原语不一致。'),
+        )
+      }
+    }
+  } else if (candidate.relationTypeId !== undefined) {
+    return relationshipIssue(
+      candidate,
+      'error',
+      'unexpected-relation-type',
+      t('内置关系类型不能携带自定义关系类型引用。'),
+    )
+  }
+
+  if (candidate.certainty !== undefined && !CERTAINTY_VALUES.has(candidate.certainty)) {
+    return relationshipIssue(
+      candidate,
+      'error',
+      'invalid-certainty',
+      t('无效的关系确定性标记。'),
+    )
+  }
+
+  if (candidate.tradition !== undefined && Array.from(candidate.tradition.trim()).length > RELATIONSHIP_TRADITION_MAX_LENGTH) {
+    return relationshipIssue(
+      candidate,
+      'error',
+      'tradition-too-long',
+      t('传承或版本说明不能超过 {0} 个字符。', [RELATIONSHIP_TRADITION_MAX_LENGTH]),
+    )
+  }
+
+  if (existing.some((relationship) => isDuplicate(candidate, relationship, lookup))) {
     return relationshipIssue(
       candidate,
       'warning',
@@ -153,19 +263,10 @@ export function validateRelationship(
     )
   }
 
-  if (candidate.category === 'parent' && closesAncestorCycle(candidate, existing)) {
-    return relationshipIssue(
-      candidate,
-      'error',
-      'ancestor-cycle',
-      t('该父母关系会形成祖先循环。'),
-    )
-  }
-
   return undefined
 }
 
-export function hasAncestorCycle(relationships: Relationship[]): boolean {
+export function hasAncestorCycle(relationships: readonly Relationship[]): boolean {
   const childrenByParent = new Map<string, string[]>()
   for (const relationship of relationships) {
     if (relationship.category !== 'parent' || !LINEAGE_RELATIONS.has(relationship.type)) continue
@@ -200,4 +301,39 @@ export function hasAncestorCycle(relationships: Relationship[]): boolean {
   }
 
   return false
+}
+
+/**
+ * Produce non-blocking info notices for unconventional but valid relationship structures
+ * (self-relationships and ancestor cycles), for presentation on the data-check / maintenance page.
+ */
+export function inspectRelationshipNotices(relationships: readonly Relationship[]): DataIssue[] {
+  const notices: DataIssue[] = []
+  for (const relationship of relationships) {
+    if (relationship.fromPersonId === relationship.toPersonId) {
+      notices.push(relationshipIssue(
+        relationship,
+        'info',
+        'self-relationship',
+        t('存在人物与自身的关系记录，请确认是否符合家谱或文献原貌。'),
+        'derived',
+      ))
+    }
+  }
+
+  if (hasAncestorCycle(relationships)) {
+    const cycleTarget = relationships.find((relationship) =>
+      relationship.category === 'parent' && LINEAGE_RELATIONS.has(relationship.type))
+    if (cycleTarget) {
+      notices.push(relationshipIssue(
+        cycleTarget,
+        'info',
+        'ancestor-cycle',
+        t('存在亲属环路，请确认是否符合家谱或文献原貌。'),
+        'derived',
+      ))
+    }
+  }
+
+  return notices
 }

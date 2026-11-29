@@ -9,15 +9,23 @@ import {
   PROJECT_DATA_CHANGED_EVENT,
   refreshNativeRepository,
   requestNativeRepositoryRefresh,
+  summarizeGedcomRelationshipLoss,
+  webStateGateway,
 } from './TauriRepository'
 import { createDemoState } from '../fixtures/demoState'
-import { RepositoryError } from './storage'
+import { isRelationTypeInUseError, RepositoryError } from './storage'
+import type { RelationType, Relationship } from '../domain/types'
 
 class MemoryGateway implements NativeStateGateway {
   snapshot: NativeStateSnapshot = { revision: 0, state: null }
   failNextSave = false
   createManualSnapshot?: NativeStateGateway['createManualSnapshot']
   listDuplicateCandidates?: NativeStateGateway['listDuplicateCandidates']
+  listRelationTypes?: NativeStateGateway['listRelationTypes']
+  saveRelationType?: NativeStateGateway['saveRelationType']
+  deleteRelationType?: NativeStateGateway['deleteRelationType']
+  getRelationTypeUsage?: NativeStateGateway['getRelationTypeUsage']
+  importRelationTypePreset?: NativeStateGateway['importRelationTypePreset']
   applyMutation?: NativeStateGateway['applyMutation']
 
   async revision() {
@@ -366,5 +374,147 @@ describe('TauriRepository', () => {
     } finally {
       window.removeEventListener('branchloom:native-state-refreshed', refreshed)
     }
+  })
+
+  it('delegates RelationType operations to the native gateway and refreshes state on mutations', async () => {
+    const gateway = new MemoryGateway()
+    const mentor: RelationType = {
+      id: 'rt-mentor',
+      projectId: 'project-demo-family',
+      revision: 1,
+      topology: 'association',
+      name: '师徒',
+      direction: 'directed',
+      fromRole: '师父',
+      toRole: '徒弟',
+      lineStyle: 'dash_dot',
+      colorToken: 'amber',
+      description: '',
+      sortOrder: 10,
+      createdAt: '2026-11-23T00:00:00.000Z',
+      updatedAt: '2026-11-23T00:00:00.000Z',
+    }
+    gateway.listRelationTypes = vi.fn(async () => [mentor])
+    gateway.saveRelationType = vi.fn(async (rt) => {
+      gateway.snapshot.revision += 1
+      return { ...rt, revision: (rt.revision ?? 1) + 1 }
+    })
+    gateway.getRelationTypeUsage = vi.fn(async () => ({ relationships: 2, publicationPlans: 1 }))
+    gateway.deleteRelationType = vi.fn(async () => {
+      gateway.snapshot.revision += 1
+    })
+    gateway.importRelationTypePreset = vi.fn(async () => {
+      gateway.snapshot.revision += 1
+      return { created: [mentor], skippedNames: [] }
+    })
+
+    const repository = await createTauriRepository(gateway)
+    const changed = vi.fn()
+    window.addEventListener(PROJECT_DATA_CHANGED_EVENT, changed)
+    try {
+      await expect(repository.listRelationTypes('project-demo-family')).resolves.toEqual([mentor])
+      await expect(repository.getRelationTypeUsage('project-demo-family', mentor.id)).resolves.toEqual({ relationships: 2, publicationPlans: 1 })
+      await expect(repository.saveRelationType(mentor, 1)).resolves.toMatchObject({ revision: 2 })
+      await expect(repository.importRelationTypePreset('project-demo-family', 'myth-literature')).resolves.toMatchObject({ created: [mentor] })
+      await expect(repository.deleteRelationType('project-demo-family', mentor.id)).resolves.toBeUndefined()
+      expect(changed).toHaveBeenCalledTimes(3)
+    } finally {
+      window.removeEventListener(PROJECT_DATA_CHANGED_EVENT, changed)
+    }
+  })
+
+  it('parses Web bridge RELATION_TYPE_IN_USE 409 responses and summarizes GEDCOM relationship loss', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ error: 'Relation type is in use', code: 'RELATION_TYPE_IN_USE' }),
+        { status: 409, headers: { 'Content-Type': 'application/json' } },
+      ),
+    )
+    try {
+      await expect(webStateGateway.deleteRelationType!('project-demo-family', 'rt-1'))
+        .rejects.toSatisfy((error) =>
+          error instanceof RepositoryError
+          && error.code === 'conflict'
+          && isRelationTypeInUseError(error))
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/__branchloom/relation-types/delete',
+        expect.objectContaining({ method: 'POST' }),
+      )
+    } finally {
+      fetchSpy.mockRestore()
+    }
+
+    const relationships: Relationship[] = [
+      {
+        id: 'r1',
+        projectId: 'p1',
+        category: 'parent',
+        type: 'biological',
+        fromPersonId: 'a',
+        toPersonId: 'b',
+        notes: '',
+        sourceIds: [],
+      },
+      {
+        id: 'r2',
+        projectId: 'p1',
+        category: 'parent',
+        type: 'custom',
+        relationTypeId: 'rt-dual',
+        fromPersonId: 'a',
+        toPersonId: 'c',
+        notes: '',
+        sourceIds: [],
+      },
+      {
+        id: 'r3',
+        projectId: 'p1',
+        category: 'association',
+        type: 'custom',
+        relationTypeId: 'rt-mentor',
+        fromPersonId: 'a',
+        toPersonId: 'd',
+        notes: '',
+        sourceIds: [],
+      },
+    ]
+    const loss = summarizeGedcomRelationshipLoss(relationships)
+    expect(loss.skippedCustomRelationships).toBe(2)
+    expect(loss.skippedAssociationRelationships).toBe(1)
+    expect(loss.skippedRelationshipReason).toContain('.blp')
+  })
+
+  it('persists and normalizes project displayStyle across native gateway reloads', async () => {
+    const gateway = new MemoryGateway()
+    const first = await createTauriRepository(gateway)
+    const [project] = await first.listProjects()
+
+    const updated = await first.updateProject(project!.id, {
+      displayStyle: { theme: 'obsidian', edgeRouting: 'bezier' },
+    })
+    expect(updated.displayStyle).toEqual({ theme: 'obsidian', edgeRouting: 'bezier' })
+
+    const reloaded = await createTauriRepository(gateway)
+    expect((await reloaded.getProject(project!.id)).displayStyle).toEqual({
+      theme: 'obsidian',
+      edgeRouting: 'bezier',
+    })
+
+    // Simulate a native SQLite payload with nullable edgeRouting on displayStyle.
+    const state = JSON.parse(gateway.snapshot.state!.stateJson) as Record<string, unknown> & {
+      projects: Array<Record<string, unknown>>
+    }
+    state.projects[0]!.displayStyle = { theme: 'studio', edgeRouting: null }
+    gateway.snapshot = {
+      revision: gateway.snapshot.revision + 1,
+      state: {
+        stateJson: JSON.stringify(state),
+        snapshotPayloadsJson: gateway.snapshot.state!.snapshotPayloadsJson,
+      },
+    }
+    const normalizedReload = await createTauriRepository(gateway)
+    expect((await normalizedReload.getProject(project!.id)).displayStyle).toEqual({
+      theme: 'studio',
+    })
   })
 })

@@ -120,6 +120,47 @@ export function repositoryContract(name: string, makeContext: MakeContext): void
         .rejects.toSatisfy((error) => expectCode(error, 'validation'))
     })
 
+    it('validates, clones, persists, and updates project displayStyle without leaking references', async () => {
+      const { repository, reopen } = makeContext()
+      const created = await repository.createProject({ name: '风格项目', description: '' })
+      expect(created.displayStyle).toBeUndefined()
+
+      const patchStyle = { theme: 'obsidian' as const }
+      const updated = await repository.updateProject(created.id, { displayStyle: patchStyle })
+      expect(updated.displayStyle).toEqual({ theme: 'obsidian', edgeRouting: 'auto' })
+
+      // Mutating caller or returned object must not affect stored project state.
+      ;(patchStyle as { theme: string }).theme = 'studio'
+      updated.displayStyle!.theme = 'atelier'
+      expect((await repository.getProject(created.id)).displayStyle).toEqual({
+        theme: 'obsidian',
+        edgeRouting: 'auto',
+      })
+
+      const reopened = await reopen().getProject(created.id)
+      expect(reopened.displayStyle).toEqual({ theme: 'obsidian', edgeRouting: 'auto' })
+
+      const explicit = await repository.updateProject(created.id, {
+        displayStyle: { theme: 'studio', edgeRouting: 'orthogonal' },
+      })
+      expect(explicit.displayStyle).toEqual({ theme: 'studio', edgeRouting: 'orthogonal' })
+      expect((await reopen().getProject(created.id)).displayStyle).toEqual({
+        theme: 'studio',
+        edgeRouting: 'orthogonal',
+      })
+
+      await expect(repository.updateProject(created.id, {
+        displayStyle: { theme: 'invalid-theme' as 'atelier' },
+      })).rejects.toSatisfy((error) => expectCode(error, 'validation'))
+      await expect(repository.updateProject(created.id, {
+        displayStyle: { theme: 'atelier', edgeRouting: 'curved' as 'auto' },
+      })).rejects.toSatisfy((error) => expectCode(error, 'validation'))
+      expect((await repository.getProject(created.id)).displayStyle).toEqual({
+        theme: 'studio',
+        edgeRouting: 'orthogonal',
+      })
+    })
+
     it('deletes one project and all of its scoped browser data without affecting other projects', async () => {
       const { repository, storage } = makeContext()
       const other = await repository.createProject({ name: '保留的项目', description: '' })
@@ -416,20 +457,86 @@ export function repositoryContract(name: string, makeContext: MakeContext): void
       expect((await repository.listPeople('project-demo-family', { ...defaultQuery, search: '海叔' })).items).toEqual([])
     })
 
-    it('rejects structural relationship errors but allows warnings', async () => {
+    it('rejects structural relationship errors while allowing self-relationships, cycles, and warnings', async () => {
       const { repository } = makeContext()
       const demo = createDemoState()
+      const projectId = demo.projects[0]!.id
       const selfParent: Relationship = {
         ...demo.relationships[0]!,
         id: 'relationship-self',
         fromPersonId: 'person-lin-hai',
         toPersonId: 'person-lin-hai',
       }
-      await expect(repository.saveRelationship(selfParent))
+      await expect(repository.saveRelationship(selfParent)).resolves.toEqual(selfParent)
+      const issues = await repository.inspectProject(projectId)
+      expect(issues).toEqual(expect.arrayContaining([
+        expect.objectContaining({ severity: 'info', code: 'self-relationship', targetId: 'relationship-self' }),
+      ]))
+
+      const invalidCustom = {
+        ...demo.relationships[0]!,
+        id: 'relationship-invalid-custom',
+        type: 'custom' as const,
+      }
+      await expect(repository.saveRelationship(invalidCustom))
         .rejects.toSatisfy((error) => expectCode(error, 'validation'))
 
       const duplicate: Relationship = { ...demo.relationships[0]!, id: 'relationship-duplicate' }
       await expect(repository.saveRelationship(duplicate)).resolves.toEqual(duplicate)
+    })
+
+    it('supports full RelationType lifecycle, preset import, usage protection, and symmetric normalization', async () => {
+      const { repository } = makeContext()
+      const demo = createDemoState()
+      const projectId = demo.projects[0]!.id
+
+      const imported = await repository.importRelationTypePreset(projectId, 'myth-literature')
+      expect(imported.created.length).toBeGreaterThanOrEqual(5)
+      expect(imported.skippedNames).toEqual([])
+
+      // Idempotent re-import skips all existing names
+      const importedAgain = await repository.importRelationTypePreset(projectId, 'myth-literature')
+      expect(importedAgain.created).toEqual([])
+      expect(importedAgain.skippedNames.length).toBe(imported.created.length)
+
+      const list = await repository.listRelationTypes(projectId)
+      const rival = list.find(({ name }) => name === '宿敌')!
+      expect(rival).toBeDefined()
+
+      // Save symmetric association with reversed person IDs -> normalized lexicographically
+      const savedAssoc = await repository.saveRelationship({
+        id: 'rel-rival-1',
+        projectId,
+        category: 'association',
+        type: 'custom',
+        relationTypeId: rival.id,
+        fromPersonId: 'person-lin-hai',
+        toPersonId: 'person-chen-fang',
+        certainty: 'legendary',
+        tradition: '  测试传承  ',
+        notes: '',
+        sourceIds: [],
+      })
+      expect(savedAssoc.fromPersonId).toBe('person-chen-fang')
+      expect(savedAssoc.toPersonId).toBe('person-lin-hai')
+      expect(savedAssoc.tradition).toBe('测试传承')
+
+      // Usage reports active relationship; delete is blocked with RELATION_TYPE_IN_USE
+      expect(await repository.getRelationTypeUsage(projectId, rival.id)).toEqual({
+        relationships: 1,
+        publicationPlans: 0,
+      })
+      await expect(repository.deleteRelationType(projectId, rival.id))
+        .rejects.toSatisfy((error) => expectCode(error, 'conflict') && (error as RepositoryError).detailCode === 'RELATION_TYPE_IN_USE')
+
+      // Referenced type locks topology & direction
+      await expect(repository.saveRelationType({ ...rival, direction: 'directed', fromRole: '甲', toRole: '乙' }, rival.revision))
+        .rejects.toSatisfy((error) => expectCode(error, 'validation'))
+
+      // Removing the relationship allows deleting the relation type
+      await repository.deleteRelationship(savedAssoc.id)
+      await repository.deleteRelationType(projectId, rival.id)
+      expect((await repository.listRelationTypes(projectId)).some(({ id }) => id === rival.id)).toBe(false)
     })
 
     it('persists participant roles only for people attached to the event', async () => {

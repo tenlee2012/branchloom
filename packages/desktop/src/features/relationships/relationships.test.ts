@@ -6,11 +6,14 @@ import { createAppRouter } from '../../app/router'
 import { useSessionStore } from '../../app/stores/session'
 import type {
   BranchloomRepository,
+  BuiltinParentRelation,
+  BuiltinPartnerRelation,
   ParentRelation,
   ParentRelationship,
   PartnerRelation,
   PartnerRelationship,
   Person,
+  RelationType,
   Relationship,
 } from '../../shared/domain/types'
 import { BrowserPrototypeRepository } from '../../shared/repository/BrowserPrototypeRepository'
@@ -180,29 +183,58 @@ describe('relationship vocabulary and inverse labels', () => {
   })
 
   it('describes parent relationships from each endpoint and partner types symmetrically', () => {
-    const labels: Record<ParentRelation, [string, string]> = {
+    const labels: Record<BuiltinParentRelation, [string, string]> = {
       biological: ['亲生子女', '亲生父母'],
       adoptive: ['养子女', '养父母'],
       step: ['继子女', '继父母'],
       guardian: ['被监护人', '监护人'],
     }
-    for (const [type, expected] of Object.entries(labels) as Array<[ParentRelation, [string, string]]>) {
+    for (const [type, expected] of Object.entries(labels) as Array<[BuiltinParentRelation, [string, string]]>) {
       const relationship = parentRelationship(`parent-${type}`, 'parent', 'child', type)
       expect(relationshipDisplayLabel(relationship, 'parent')).toBe(expected[0])
       expect(relationshipDisplayLabel(relationship, 'child')).toBe(expected[1])
     }
 
-    const partnerLabels: Record<PartnerRelation, string> = {
+    const partnerLabels: Record<BuiltinPartnerRelation, string> = {
       engaged: '订婚伴侣',
       married: '配偶',
       partner: '事实伴侣',
       separated: '分居伴侣',
       divorced: '前配偶',
     }
-    for (const [type, expected] of Object.entries(partnerLabels) as Array<[PartnerRelation, string]>) {
+    for (const [type, expected] of Object.entries(partnerLabels) as Array<[BuiltinPartnerRelation, string]>) {
       expect(relationshipDisplayLabel(partnerRelationship(type), 'person-lin-hai')).toBe(expected)
       expect(relationshipDisplayLabel(partnerRelationship(type), 'person-chen-fang')).toBe(expected)
     }
+
+    const mentorType: RelationType = {
+      id: 'rt-mentor',
+      projectId: PROJECT_ID,
+      topology: 'association',
+      name: '师徒',
+      direction: 'directed',
+      fromRole: '师父',
+      toRole: '徒弟',
+      lineStyle: 'dash_dot',
+      colorToken: 'amber',
+      description: '',
+      sortOrder: 10,
+      createdAt: '2032-03-04T05:06:07.000Z',
+      updatedAt: '2032-03-04T05:06:07.000Z',
+    }
+    const mentorRel: Relationship = {
+      id: 'assoc-mentor',
+      projectId: PROJECT_ID,
+      category: 'association',
+      type: 'custom',
+      relationTypeId: mentorType.id,
+      fromPersonId: 'person-silenus',
+      toPersonId: 'person-dionysus',
+      notes: '',
+      sourceIds: [],
+    }
+    expect(relationshipDisplayLabel(mentorRel, 'person-silenus', undefined, [mentorType])).toBe('徒弟（师徒）')
+    expect(relationshipDisplayLabel(mentorRel, 'person-dionysus', undefined, [mentorType])).toBe('师父（师徒）')
   })
 
   it('distinguishes explicitly recorded fathers and mothers by sex', () => {
@@ -233,29 +265,61 @@ describe('relationship vocabulary and inverse labels', () => {
 })
 
 describe('relationship editor validation', () => {
-  it('blocks a self relationship with an explained accessible error', async () => {
+  it('permits unconventional self-relationships and ancestor cycles without blocking save', async () => {
     const { wrapper } = await mountRelationshipEditor()
     await wrapper.get('select[name="relativePersonId"]').setValue('person-lin-hai')
-
-    const feedback = wrapper.get('[data-relationship-feedback][role="alert"]')
-    expect(feedback.text()).toContain('不能成为自己的父母或监护人')
-    expect(wrapper.get('button[name="保存关系"]').attributes('disabled')).toBeDefined()
-  })
-
-  it('blocks biological and adoptive ancestor cycles but permits non-lineage parent types', async () => {
-    const { wrapper } = await mountRelationshipEditor()
-    await wrapper.get('select[name="relativePersonId"]').setValue('person-lin-chen')
-    await wrapper.get('select[name="direction"]').setValue('relative-is-parent')
-
-    expect(wrapper.get('[data-relationship-feedback][role="alert"]').text()).toContain('祖先循环')
-    expect(wrapper.get('button[name="保存关系"]').attributes('disabled')).toBeDefined()
-
-    await wrapper.get('select[name="relationshipType"]').setValue('adoptive')
-    expect(wrapper.get('[data-relationship-feedback][role="alert"]').text()).toContain('祖先循环')
-
-    await wrapper.get('select[name="relationshipType"]').setValue('step')
     expect(wrapper.find('[data-relationship-feedback][role="alert"]').exists()).toBe(false)
     expect(wrapper.get('button[name="保存关系"]').attributes('disabled')).toBeUndefined()
+
+    await wrapper.get('select[name="relativePersonId"]').setValue('person-lin-chen')
+    await wrapper.get('select[name="direction"]').setValue('relative-is-parent')
+    expect(wrapper.find('[data-relationship-feedback][role="alert"]').exists()).toBe(false)
+    expect(wrapper.get('button[name="保存关系"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('creates a directed custom association with flip-direction preview, certainty, and tradition', async () => {
+    const repository = makeRepository()
+    const mentorType = await repository.saveRelationType({
+      id: 'rt-mentor',
+      projectId: PROJECT_ID,
+      topology: 'association',
+      name: '师徒',
+      direction: 'directed',
+      fromRole: '师父',
+      toRole: '徒弟',
+      lineStyle: 'dash_dot',
+      colorToken: 'amber',
+      description: '',
+      sortOrder: 10,
+      createdAt: '2032-03-04T05:06:07.000Z',
+      updatedAt: '2032-03-04T05:06:07.000Z',
+    })
+    const { wrapper } = await mountRelationshipEditor(repository, undefined, 'person-lin-hai')
+
+    await wrapper.get('select[name="relativePersonId"]').setValue('person-lin-chen')
+    await wrapper.get('select[name="category"]').setValue('association')
+    await flushPromises()
+    expect(wrapper.get('[data-relationship-preview]').text()).toContain('林海（师父） → 林晨（徒弟）')
+
+    await wrapper.get('button[name="反转方向"]').trigger('click')
+    expect(wrapper.get('[data-relationship-preview]').text()).toContain('林晨（师父） → 林海（徒弟）')
+
+    await wrapper.get('select[name="certainty"]').setValue('legendary')
+    await wrapper.get('input[name="tradition"]').setValue('古希腊狄俄尼索斯神话')
+    await wrapper.get('button[name="保存关系"]').trigger('click')
+    await flushPromises()
+
+    const saved = (await repository.listRelationships(PROJECT_ID))
+      .find((item) => item.category === 'association' && item.relationTypeId === mentorType.id)
+    expect(saved).toMatchObject({
+      category: 'association',
+      type: 'custom',
+      relationTypeId: mentorType.id,
+      fromPersonId: 'person-lin-chen',
+      toPersonId: 'person-lin-hai',
+      certainty: 'legendary',
+      tradition: '古希腊狄俄尼索斯神话',
+    })
   })
 
   it('shows duplicate edges as a non-blocking warning and saves only once on double submit', async () => {
@@ -357,7 +421,7 @@ describe('relationship editor validation', () => {
     expect(saved.sourceIds).toEqual(existing.sourceIds)
   })
 
-  it('preserves stored partner endpoints when editing from the to-person detail', async () => {
+  it('normalizes symmetric partner endpoints lexicographically when editing from the to-person detail', async () => {
     const repository = makeRepository()
     const existing = (await repository.listRelationships(PROJECT_ID))
       .find(({ id }) => id === 'relationship-hai-fang')!
@@ -371,10 +435,9 @@ describe('relationship editor validation', () => {
 
     const saved = (await repository.listRelationships(PROJECT_ID))
       .find(({ id }) => id === existing.id)!
-    expect([saved.fromPersonId, saved.toPersonId]).toEqual([
-      existing.fromPersonId,
-      existing.toPersonId,
-    ])
+    expect([saved.fromPersonId, saved.toPersonId]).toEqual(
+      [existing.fromPersonId, existing.toPersonId].sort(),
+    )
     expect(saved).toMatchObject({
       start: { display: '1987' },
       notes: '从关系另一端补充的记录',
@@ -411,7 +474,7 @@ describe('relationship editor validation', () => {
     })
   })
 
-  it('keeps a to-side current person in place while replacing the other partner', async () => {
+  it('retains the current person and normalizes symmetric partner endpoints when replacing the other partner', async () => {
     const repository = makeRepository()
     const existing = (await repository.listRelationships(PROJECT_ID))
       .find(({ id }) => id === 'relationship-hai-fang')!
@@ -423,10 +486,9 @@ describe('relationship editor validation', () => {
 
     const saved = (await repository.listRelationships(PROJECT_ID))
       .find(({ id }) => id === existing.id)!
-    expect([saved.fromPersonId, saved.toPersonId]).toEqual([
-      'person-liu-ming',
-      existing.toPersonId,
-    ])
+    expect([saved.fromPersonId, saved.toPersonId]).toEqual(
+      ['person-liu-ming', existing.toPersonId].sort(),
+    )
 
     await repository.undo()
     expect((await repository.listRelationships(PROJECT_ID)).find(({ id }) => id === existing.id))
@@ -835,5 +897,67 @@ describe('person detail relationship entry points', () => {
     expect(editor.props('relationship')).toMatchObject({ id: 'relationship-hai-fang' })
     expect(editor.get('select[name="relativePersonId"]').element).toHaveProperty('value', 'person-chen-fang')
     expect(editor.get('select[name="relationshipType"]').element).toHaveProperty('value', 'divorced')
+  })
+
+  it('splits person detail into kinship and associations with custom roles and certainty badges', async () => {
+    const repository = makeRepository()
+    const mentorType = await repository.saveRelationType({
+      id: 'rt-mentor',
+      projectId: PROJECT_ID,
+      topology: 'association',
+      name: '师徒',
+      direction: 'directed',
+      fromRole: '师父',
+      toRole: '徒弟',
+      lineStyle: 'dash_dot',
+      colorToken: 'amber',
+      description: '',
+      sortOrder: 10,
+      createdAt: '2032-03-04T05:06:07.000Z',
+      updatedAt: '2032-03-04T05:06:07.000Z',
+    })
+    await repository.saveRelationship({
+      id: 'rel-mentor-detail',
+      projectId: PROJECT_ID,
+      category: 'association',
+      type: 'custom',
+      relationTypeId: mentorType.id,
+      fromPersonId: 'person-lin-hai',
+      toPersonId: 'person-liu-ming',
+      certainty: 'disputed',
+      tradition: '地方志记载',
+      notes: '',
+      sourceIds: [],
+    })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const router = createAppRouter('memory')
+    await router.push(`/project/${PROJECT_ID}/people/person-lin-hai`)
+    const wrapper = mount(PersonDetailView, {
+      attachTo: document.body,
+      global: {
+        plugins: [pinia, router],
+        provide: { [branchloomRepositoryKey as symbol]: repository },
+        stubs: { Teleport: true },
+      },
+    })
+    mountedWrappers.push(wrapper)
+    await router.isReady()
+    await flushPromises()
+
+    const kinshipSection = wrapper.get('[data-person-relationships]')
+    expect(kinshipSection.text()).toContain('亲属关系')
+    expect(kinshipSection.text()).not.toContain('地方志记载')
+
+    const associationsSection = wrapper.get('[data-person-associations]')
+    expect(associationsSection.text()).toContain('关联关系')
+    expect(associationsSection.text()).toContain('徒弟（师徒）')
+    expect(associationsSection.text()).toContain('刘明')
+    expect(associationsSection.text()).toContain('〔存疑：地方志记载〕')
+
+    await associationsSection.get('button[name="添加关联关系"]').trigger('click')
+    await flushPromises()
+    const editor = wrapper.getComponent(RelationshipEditor)
+    expect(editor.get('select[name="category"]').element).toHaveProperty('value', 'association')
   })
 })

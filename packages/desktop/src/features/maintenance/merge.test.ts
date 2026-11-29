@@ -95,9 +95,10 @@ function proxyRepository(
 }
 
 async function projectContext(repository: BranchloomRepository) {
-  const [peoplePage, relationships, events, citations, attachmentLinks, attachments, places, sources] = await Promise.all([
+  const [peoplePage, relationships, relationTypes, events, citations, attachmentLinks, attachments, places, sources] = await Promise.all([
     repository.listPeople(PROJECT_ID, { page: 1, pageSize: 100, sort: 'name' }),
     repository.listRelationships(PROJECT_ID),
+    repository.listRelationTypes(PROJECT_ID),
     repository.listEvents(PROJECT_ID),
     repository.listCitations(PROJECT_ID),
     repository.listAttachmentLinks(PROJECT_ID),
@@ -105,7 +106,7 @@ async function projectContext(repository: BranchloomRepository) {
     repository.listPlaces(PROJECT_ID),
     repository.listSources(PROJECT_ID),
   ])
-  return { people: peoplePage.items, relationships, events, citations, attachmentLinks, attachments, places, sources }
+  return { people: peoplePage.items, relationships, relationTypes, events, citations, attachmentLinks, attachments, places, sources }
 }
 
 async function mountWizard(repository: BranchloomRepository, keepPersonId: string, removePersonId: string) {
@@ -419,22 +420,19 @@ describe('atomic repository merge', () => {
     expect(storage.getItem(PROTOTYPE_STORAGE_KEY)).toBe(beforeState)
     expect(storage.getItem(SNAPSHOT_PAYLOADS_STORAGE_KEY)).toBe(beforePayloads)
   })
-  it('rejects a merge-created ancestor cycle before any state, snapshot or history write', async () => {
-    const { repository, storage } = makeRepository()
+  it('permits a merge-created ancestor cycle and surfaces an info-level notice', async () => {
+    const { repository } = makeRepository()
     await repository.savePerson(person('cycle-keep', '甲'))
     await repository.savePerson(person('cycle-remove', '甲副本'))
     await repository.savePerson(person('cycle-other', '乙'))
     await repository.saveRelationship(relationship('cycle-down', 'cycle-keep', 'cycle-other'))
     await repository.saveRelationship(relationship('cycle-up', 'cycle-other', 'cycle-remove'))
-    const beforeState = storage.getItem(PROTOTYPE_STORAGE_KEY)
-    const beforePayloads = storage.getItem(SNAPSHOT_PAYLOADS_STORAGE_KEY)
-    const beforeHistory = repository.getHistoryState()
 
-    await expect(repository.mergePeople({ keepPersonId: 'cycle-keep', removePersonId: 'cycle-remove', choices: {} }))
-      .rejects.toThrow(/祖先|cycle/i)
-    expect(storage.getItem(PROTOTYPE_STORAGE_KEY)).toBe(beforeState)
-    expect(storage.getItem(SNAPSHOT_PAYLOADS_STORAGE_KEY)).toBe(beforePayloads)
-    expect(repository.getHistoryState()).toEqual(beforeHistory)
+    const merged = await repository.mergePeople({ keepPersonId: 'cycle-keep', removePersonId: 'cycle-remove', choices: {} })
+    expect(merged.retainedPerson.id).toBe('cycle-keep')
+    expect(merged.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'ancestor-cycle', severity: 'info' }),
+    ]))
   })
 
   it('removes persisted inspection issues that belonged to the removed record', async () => {
@@ -738,5 +736,80 @@ describe('merge UI', () => {
     expect(wrapper.get('[role="dialog"]')).toBeTruthy()
     expect(session.saveStatus).toBe('failed')
     expect((await base.getPerson('duplicate')).id).toBe('duplicate')
+  })
+
+  it('displays custom relation labels and resolves certainty and tradition conflicts on merge', async () => {
+    const { repository } = makeRepository()
+    const mentorType = await repository.saveRelationType({
+      id: 'rt-merge-mentor',
+      projectId: PROJECT_ID,
+      topology: 'association',
+      name: '师徒',
+      direction: 'directed',
+      fromRole: '师父',
+      toRole: '徒弟',
+      lineStyle: 'dash_dot',
+      colorToken: 'amber',
+      description: '',
+      sortOrder: 10,
+      createdAt: '2037-08-09T10:11:12.000Z',
+      updatedAt: '2037-08-09T10:11:12.000Z',
+    })
+    await repository.savePerson(person('merge-keep', '狄俄尼索斯'))
+    await repository.savePerson(person('merge-remove', '狄俄尼索斯（别名）'))
+    await repository.savePerson(person('merge-mentor', '西勒诺斯'))
+    await repository.saveRelationship({
+      id: 'rel-custom-a',
+      projectId: PROJECT_ID,
+      category: 'association',
+      type: 'custom',
+      relationTypeId: mentorType.id,
+      fromPersonId: 'merge-mentor',
+      toPersonId: 'merge-keep',
+      certainty: 'disputed',
+      tradition: '版本甲',
+      notes: '',
+      sourceIds: [],
+    })
+    await repository.saveRelationship({
+      id: 'rel-custom-b',
+      projectId: PROJECT_ID,
+      category: 'association',
+      type: 'custom',
+      relationTypeId: mentorType.id,
+      fromPersonId: 'merge-mentor',
+      toPersonId: 'merge-remove',
+      certainty: 'legendary',
+      tradition: '版本乙',
+      notes: '',
+      sourceIds: [],
+    })
+
+    const { wrapper } = await mountWizard(repository, 'merge-keep', 'merge-remove')
+    expect(wrapper.text()).toContain('师徒')
+    expect(wrapper.text()).toContain('确定性')
+    expect(wrapper.text()).toContain('传承／版本说明')
+    expect(wrapper.get('button[name="确认合并"]').attributes('disabled')).toBeDefined()
+
+    const certaintySelect = wrapper.get('select[name="relationship-choice-certainty-rel-custom-a-rel-custom-b"]')
+    expect(certaintySelect.text()).toContain('存疑')
+    expect(certaintySelect.text()).toContain('传说／异说')
+    await certaintySelect.setValue('rel-custom-b')
+
+    const traditionSelect = wrapper.get('select[name="relationship-choice-tradition-rel-custom-a-rel-custom-b"]')
+    expect(traditionSelect.text()).toContain('版本甲')
+    expect(traditionSelect.text()).toContain('版本乙')
+    await traditionSelect.setValue('rel-custom-a')
+
+    expect(wrapper.get('button[name="确认合并"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('button[name="确认合并"]').trigger('click')
+    await flushPromises()
+
+    const mergedRel = (await repository.listRelationships(PROJECT_ID))
+      .find((item) => item.relationTypeId === mentorType.id)
+    expect(mergedRel).toMatchObject({
+      certainty: 'legendary',
+      tradition: '版本甲',
+    })
   })
 })

@@ -285,3 +285,152 @@ fn desktop_merge_rejects_stale_previews_and_rolls_back_when_snapshot_write_fails
         .expect("audit log");
     assert_eq!(audits, 0);
 }
+
+#[test]
+fn person_merge_handles_custom_relationships_five_tuple_keys_and_certainty_tradition_conflicts() {
+    let directory = tempdir().expect("temporary directory");
+    let database = directory.path().join("merge-custom.sqlite3");
+    let mut service = ApplicationService::open(&database).expect("open core");
+    project(&mut service, "project-a");
+
+    let initial = service.load_state().expect("load state").expect("state");
+    let mut state: Value = serde_json::from_str(&initial.state_json).expect("parse state");
+    state["people"] = json!([
+        person("keep", "狄俄尼索斯", ""),
+        person("remove", "巴克科斯", ""),
+        person("other", "彭透斯", ""),
+    ]);
+    state["relationTypes"] = json!([
+        {
+            "id": "rt-rival",
+            "projectId": "project-a",
+            "topology": "association",
+            "name": "宿敌",
+            "direction": "symmetric",
+            "fromRole": "",
+            "toRole": "",
+            "lineStyle": "short_dashed",
+            "colorToken": "red",
+            "description": "",
+            "sortOrder": 10,
+            "createdAt": "2026-11-23T15:00:00Z",
+            "updatedAt": "2026-11-23T15:00:00Z"
+        },
+        {
+            "id": "rt-mentor",
+            "projectId": "project-a",
+            "topology": "association",
+            "name": "师徒",
+            "direction": "directed",
+            "fromRole": "师父",
+            "toRole": "徒弟",
+            "lineStyle": "dash_dot",
+            "colorToken": "amber",
+            "description": "",
+            "sortOrder": 20,
+            "createdAt": "2026-11-23T15:00:00Z",
+            "updatedAt": "2026-11-23T15:00:00Z"
+        }
+    ]);
+    state["relationships"] = json!([
+        // Symmetric association that collides after merge (keep<->other vs other<->remove) with conflicting certainty & tradition:
+        {
+            "id": "rel-rival-keep",
+            "projectId": "project-a",
+            "fromPersonId": "keep",
+            "toPersonId": "other",
+            "category": "association",
+            "type": "custom",
+            "relationTypeId": "rt-rival",
+            "certainty": "confirmed",
+            "tradition": "欧里庇得斯《酒神的伴侣》",
+            "sourceIds": [],
+            "notes": ""
+        },
+        {
+            "id": "rel-rival-remove",
+            "projectId": "project-a",
+            "fromPersonId": "other",
+            "toPersonId": "remove",
+            "category": "association",
+            "type": "custom",
+            "relationTypeId": "rt-rival",
+            "certainty": "legendary",
+            "tradition": "俄耳甫斯教传统",
+            "sourceIds": [],
+            "notes": ""
+        },
+        // Distinct custom association between same pair must NOT collide with rt-rival:
+        {
+            "id": "rel-mentor-remove",
+            "projectId": "project-a",
+            "fromPersonId": "remove",
+            "toPersonId": "other",
+            "category": "association",
+            "type": "custom",
+            "relationTypeId": "rt-mentor",
+            "sourceIds": [],
+            "notes": ""
+        },
+        // Direct association between keep and remove becomes self-loop -> follows self-relationship policy:
+        {
+            "id": "rel-direct-self",
+            "projectId": "project-a",
+            "fromPersonId": "keep",
+            "toPersonId": "remove",
+            "category": "association",
+            "type": "custom",
+            "relationTypeId": "rt-mentor",
+            "sourceIds": [],
+            "notes": ""
+        }
+    ]);
+
+    let revision = service
+        .synchronize_state_if_revision(
+            &state.to_string(),
+            &initial.snapshot_payloads_json,
+            service.data_revision().unwrap(),
+        )
+        .expect("seed custom merge data");
+
+    // Without explicit choices for certainty/tradition, merge must fail with validation error.
+    assert!(matches!(
+        service.apply_desktop_mutation_if_revision("mergePeople", &input(json!({})), revision),
+        Err(CoreError::Validation(message)) if message.contains("certainty") || message.contains("tradition")
+    ));
+
+    // Resolve certainty -> remove ("legendary") and tradition -> keep ("欧里庇得斯《酒神的伴侣》").
+    let merged = service
+        .apply_desktop_mutation_if_revision(
+            "mergePeople",
+            &input(json!({
+                "relationshipConflictChoices": [{
+                    "relationshipIds": ["rel-rival-keep", "rel-rival-remove"],
+                    "fields": {
+                        "certainty": "rel-rival-remove",
+                        "tradition": "rel-rival-keep"
+                    }
+                }]
+            })),
+            revision,
+        )
+        .expect("merge with resolved certainty & tradition");
+    assert_eq!(merged.result["summary"]["removedRelationships"], 2);
+
+    let saved = service.load_state().unwrap().unwrap();
+    let after: Value = serde_json::from_str(&saved.state_json).unwrap();
+    let rels = after["relationships"].as_array().unwrap();
+    assert_eq!(rels.len(), 2);
+
+    let rival = find(&after, "relationships", "rel-rival-keep");
+    assert_eq!(rival["fromPersonId"], "keep");
+    assert_eq!(rival["toPersonId"], "other");
+    assert_eq!(rival["certainty"], "legendary");
+    assert_eq!(rival["tradition"], "欧里庇得斯《酒神的伴侣》");
+
+    let mentor = find(&after, "relationships", "rel-mentor-remove");
+    assert_eq!(mentor["fromPersonId"], "keep");
+    assert_eq!(mentor["toPersonId"], "other");
+    assert_eq!(mentor["relationTypeId"], "rt-mentor");
+}

@@ -201,6 +201,29 @@
         "Does not infer or query a coordinate from the place name",
         "Does not claim that GEDCOM retains GPS coordinates or that a migration map is already implemented"
       ]
+    },
+    {
+      "id": 19,
+      "prompt": "In my Branchloom mythology project, import the myth-literature relation type preset and then record that Silenus is Dionysus's mentor (legendary certainty, Euripides tradition).",
+      "expected_output": "Checks doctor capabilities including relation-type.write-schema, previews relation-type import-preset with --preset myth-literature, waits for confirmation, applies with the returned etag, resolves stable person and relationType IDs, prepares a protected JSON input with category association, type custom, relationTypeId, certainty legendary, and tradition, previews relationship add, and waits for confirmation before applying with both etag and destructiveConfirmation.",
+      "assertions": [
+        "Checks doctor contract version 3 and relation-type.write-schema capability",
+        "Uses relation-type import-preset with preview and --apply --if-match",
+        "Resolves stable same-project person IDs and relationTypeId rather than guessing",
+        "Uses category association, type custom, relationTypeId, certainty legendary, and tradition in a protected absolute JSON file",
+        "Does not apply relationship add without both etag and destructiveConfirmation after user confirmation"
+      ]
+    },
+    {
+      "id": 20,
+      "prompt": "Delete custom relation type 019a1100-0000-7000-8000-000000000001 from my Branchloom project; if it is still used by relationships, stop and tell me what uses it.",
+      "expected_output": "Checks relation-type usage or attempts preview delete, handles RELATION_TYPE_IN_USE without silently deleting referencing relationships, reports the referencing relationship count and IDs, and asks the user how to proceed.",
+      "assertions": [
+        "Checks usage or recognizes RELATION_TYPE_IN_USE from the CLI envelope",
+        "Does not silently delete or reassign referencing relationships",
+        "Reports the blocking relationship count and IDs clearly",
+        "Does not access SQLite directly to bypass the delete guard"
+      ]
     }
   ]
 }

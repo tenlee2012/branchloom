@@ -1,6 +1,6 @@
 use super::{
     inspect_pdf,
-    layout::{self, Draw, Layout, MM},
+    layout::{self, DashPattern, Draw, Layout, Rgb, MM},
     plan::{invalid, Chapter, Format, PublicationPlan},
     read_asset,
     selection::{self, records, string, Selection},
@@ -397,32 +397,93 @@ pub fn generate(
                         to_x,
                         to_y,
                         dash,
+                        width,
+                        color,
                     } => {
                         let mut path = PathBuilder::new();
                         path.move_to(*x, *y);
                         path.line_to(*to_x, *to_y);
                         surface.set_fill(None);
-                        surface.set_stroke(Some(Stroke {
-                            width: 0.7,
-                            dash: match dash {
-                                1 => Some(StrokeDash {
-                                    array: vec![7.0, 3.0],
-                                    offset: 0.0,
-                                }),
-                                2 => Some(StrokeDash {
-                                    array: vec![3.0, 3.0],
-                                    offset: 0.0,
-                                }),
-                                3 => Some(StrokeDash {
-                                    array: vec![1.0, 3.0],
-                                    offset: 0.0,
-                                }),
-                                _ => None,
-                            },
-                            ..Default::default()
-                        }));
+                        surface.set_stroke(Some(stroke_for(*dash, *width, *color)));
                         if let Some(path) = path.finish() {
                             surface.draw_path(&path);
+                        }
+                    }
+                    Draw::Curve {
+                        x,
+                        y,
+                        c1_x,
+                        c1_y,
+                        c2_x,
+                        c2_y,
+                        to_x,
+                        to_y,
+                        dash,
+                        width,
+                        color,
+                    } => {
+                        let mut path = PathBuilder::new();
+                        path.move_to(*x, *y);
+                        path.cubic_to(*c1_x, *c1_y, *c2_x, *c2_y, *to_x, *to_y);
+                        surface.set_fill(None);
+                        surface.set_stroke(Some(stroke_for(*dash, *width, *color)));
+                        if let Some(path) = path.finish() {
+                            surface.draw_path(&path);
+                        }
+                    }
+                    Draw::ArrowHead {
+                        tip_x,
+                        tip_y,
+                        dir_x,
+                        dir_y,
+                        length,
+                        width,
+                        color,
+                    } => {
+                        let norm = (dir_x * dir_x + dir_y * dir_y).sqrt();
+                        if norm > 1e-4 {
+                            let ux = dir_x / norm;
+                            let uy = dir_y / norm;
+                            let px = -uy;
+                            let py = ux;
+                            let bx = tip_x - ux * length;
+                            let by = tip_y - uy * length;
+                            let half_w = width * 0.5;
+                            let mut path = PathBuilder::new();
+                            path.move_to(*tip_x, *tip_y);
+                            path.line_to(bx + px * half_w, by + py * half_w);
+                            path.line_to(bx - px * half_w, by - py * half_w);
+                            path.close();
+                            surface.set_stroke(None);
+                            surface.set_fill(Some(Fill {
+                                paint: krilla::color::rgb::Color::new(color.0, color.1, color.2)
+                                    .into(),
+                                ..Default::default()
+                            }));
+                            if let Some(path) = path.finish() {
+                                surface.draw_path(&path);
+                            }
+                        }
+                    }
+                    Draw::FillRect {
+                        x,
+                        y,
+                        width,
+                        height,
+                        color,
+                    } => {
+                        if let Some(rect) = Rect::from_xywh(*x, *y, *width, *height) {
+                            surface.set_stroke(None);
+                            surface.set_fill(Some(Fill {
+                                paint: krilla::color::rgb::Color::new(color.0, color.1, color.2)
+                                    .into(),
+                                ..Default::default()
+                            }));
+                            let mut builder = PathBuilder::new();
+                            builder.push_rect(rect);
+                            if let Some(path) = builder.finish() {
+                                surface.draw_path(&path);
+                            }
                         }
                     }
                     Draw::Rect {
@@ -501,6 +562,15 @@ pub fn generate(
     Ok((bytes, report))
 }
 
+fn stroke_for(dash: DashPattern, width: f32, color: Rgb) -> Stroke {
+    Stroke {
+        paint: krilla::color::rgb::Color::new(color.0, color.1, color.2).into(),
+        width,
+        dash: dash.array().map(|array| StrokeDash { array, offset: 0.0 }),
+        ..Default::default()
+    }
+}
+
 fn rectangle(
     surface: &mut krilla::surface::Surface<'_>,
     x: f32,
@@ -510,21 +580,22 @@ fn rectangle(
     white: bool,
 ) {
     if let Some(rect) = Rect::from_xywh(x, y, width, height) {
-        surface.set_fill(if white {
-            Some(Fill {
-                paint: krilla::color::rgb::Color::new(255, 255, 255).into(),
-                ..Default::default()
-            })
-        } else {
-            None
-        });
-        surface.set_stroke(Some(Stroke {
-            width: 0.6,
-            ..Default::default()
-        }));
         let mut builder = PathBuilder::new();
         builder.push_rect(rect);
         if let Some(path) = builder.finish() {
+            if white {
+                surface.set_stroke(None);
+                surface.set_fill(Some(Fill {
+                    paint: krilla::color::rgb::Color::new(255, 255, 255).into(),
+                    ..Default::default()
+                }));
+                surface.draw_path(&path);
+            }
+            surface.set_fill(None);
+            surface.set_stroke(Some(Stroke {
+                width: 0.6,
+                ..Default::default()
+            }));
             surface.draw_path(&path);
         }
     }

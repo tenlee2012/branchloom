@@ -8,7 +8,7 @@ import ProjectManagementTabs from '../../../app/components/ProjectManagementTabs
 import { useNotificationsStore } from '../../../app/stores/notifications'
 import { useSessionStore } from '../../../app/stores/session'
 import BaseButton from '../../../design-system/BaseButton.vue'
-import type { Project } from '../../../shared/domain/types'
+import type { Project, RelationType, Relationship } from '../../../shared/domain/types'
 import { useBranchloomRepository } from '../../../shared/repository/injection'
 import { exchangeDestination, exchangeErrorMessage, exchangeFileName, selectedFileName } from '../model/exchangeFile'
 import {
@@ -17,7 +17,9 @@ import {
   importProjectGedcom,
   importProjectArchive,
   requestNativeRepositoryRefresh,
+  summarizeGedcomRelationshipLoss,
   supportsProjectArchives,
+  type GedcomExchangeSummary,
 } from '../../../shared/repository/TauriRepository'
 
 const route = useRoute()
@@ -28,22 +30,41 @@ const session = useSessionStore()
 const projectId = computed(() => String(route.params.projectId ?? ''))
 const nativeArchivesAvailable = supportsProjectArchives()
 const project = ref<Project>()
+const projectRelationships = ref<Relationship[]>([])
+const projectRelationTypes = ref<RelationType[]>([])
 const mode = ref<'import' | 'export'>('import')
 const format = ref<'blp' | 'gedcom'>(route.params.format === 'gedcom' ? 'gedcom' : 'blp')
 const busy = ref(false)
 const overwrite = ref(false)
 const failure = ref('')
 const result = ref('')
+const lastGedcomExport = ref<GedcomExchangeSummary>()
 let loadRequest = 0
+
+const gedcomLossPreview = computed(() =>
+  summarizeGedcomRelationshipLoss(projectRelationships.value, projectRelationTypes.value))
+const hasGedcomLossPreview = computed(() =>
+  gedcomLossPreview.value.skippedCustomRelationships > 0
+  || gedcomLossPreview.value.skippedRelationTypes > 0)
 
 async function loadProject() {
   const request = ++loadRequest
   project.value = undefined
+  projectRelationships.value = []
+  projectRelationTypes.value = []
   failure.value = ''
   if (!projectId.value) return
   try {
-    const next = await repository.getProject(projectId.value)
-    if (request === loadRequest) project.value = next
+    const [next, relationshipsResult, relationTypesResult] = await Promise.all([
+      repository.getProject(projectId.value),
+      repository.listRelationships(projectId.value).catch(() => [] as Relationship[]),
+      repository.listRelationTypes(projectId.value).catch(() => [] as RelationType[]),
+    ])
+    if (request === loadRequest) {
+      project.value = next
+      projectRelationships.value = relationshipsResult
+      projectRelationTypes.value = relationTypesResult
+    }
   } catch (error) {
     if (request === loadRequest) failure.value = exchangeErrorMessage(error, t('当前项目暂时无法读取'))
   }
@@ -107,6 +128,7 @@ async function chooseExportDestination() {
   if (!nativeArchivesAvailable || !project.value || busy.value) return
   failure.value = ''
   result.value = ''
+  lastGedcomExport.value = undefined
   const selectedFormat = format.value
   const selected = await save({
     title: selectedFormat === 'gedcom' ? t('导出 GEDCOM 文件') : t('导出 Branchloom 项目包'),
@@ -122,10 +144,22 @@ async function chooseExportDestination() {
   try {
     if (selectedFormat === 'gedcom') {
       const exported = await exportProjectGedcom(project.value.id, destination)
-      const warning = exported.warnings.length ? ` ${exported.warnings.join('；')}` : ''
+      lastGedcomExport.value = exported
+      const skippedCustom = exported.skippedCustomRelationships ?? 0
+      const notices: string[] = []
+      if (skippedCustom > 0) {
+        notices.push(t('已跳过 {0} 条自定义或关联关系（GEDCOM 不支持此类关系，完整备份请使用 .blp 项目包）。', [skippedCustom]))
+      }
+      if (exported.skippedRelationshipReason && !notices.includes(exported.skippedRelationshipReason)) {
+        notices.push(exported.skippedRelationshipReason)
+      }
+      for (const item of exported.warnings) {
+        if (!notices.includes(item)) notices.push(item)
+      }
+      const warning = notices.length ? ` ${notices.join('；')}` : ''
       result.value = t('GEDCOM 已保存到 {0}。{1}', [destination, warning])
       notifications.push(t('GEDCOM 导出成功：{0}', [selectedFileName(destination)]), 'success')
-      if (exported.warnings.length) notifications.push(exported.warnings.join('；'), 'warning')
+      if (notices.length) notifications.push(notices.join('；'), 'warning')
     } else {
       await exportProjectArchive(project.value.id, destination)
       result.value = t('项目包已保存到 {0}', [destination])
@@ -141,6 +175,7 @@ async function chooseExportDestination() {
 watch(projectId, () => {
   mode.value = 'import'
   result.value = ''
+  lastGedcomExport.value = undefined
   void loadProject()
 }, { immediate: true })
 
@@ -207,13 +242,44 @@ watch(() => route.params.format, (nextFormat) => {
       <div v-else-if="project" class="exchange-card__project">
         <span>{{ t('准备导出') }}</span><strong>{{ project.name }}</strong><code>{{ project.id }}</code>
       </div>
+      <div
+        v-if="format === 'gedcom' && hasGedcomLossPreview"
+        class="exchange-card__loss-notice"
+        data-gedcom-loss-preview
+        role="status"
+      >
+        <strong>{{ t('自定义关系映射提示') }}</strong>
+        <p v-if="gedcomLossPreview.skippedCustomRelationships > 0">
+          {{
+            t('当前项目包含 {0} 条自定义或关联关系（其中 {1} 条非亲属关联），GEDCOM 导出将跳过这些记录；如需完整备份请导出 .blp 项目包。', [
+              gedcomLossPreview.skippedCustomRelationships,
+              gedcomLossPreview.skippedAssociationRelationships,
+            ])
+          }}
+        </p>
+        <p v-if="gedcomLossPreview.skippedRelationshipReason">
+          {{ gedcomLossPreview.skippedRelationshipReason }}
+        </p>
+      </div>
       <BaseButton :name="format === 'gedcom' ? t('导出 GEDCOM 文件') : t('导出 .blp 项目包')" size="lg" :loading="busy" :disabled="!nativeArchivesAvailable || !project" @click="chooseExportDestination">
         <IconDownload :size="19" aria-hidden="true" /> {{ t('选择保存位置') }} </BaseButton>
     </section>
 
     <p v-if="!nativeArchivesAvailable" class="exchange-view__availability" role="note"> {{ t('文件导入与导出需要在 Branchloom 桌面版中使用。') }} </p>
     <p v-if="failure" class="exchange-view__message exchange-view__message--error" role="alert">{{ failure }}</p>
-    <p v-if="result" class="exchange-view__message" role="status">{{ result }}</p>
+    <div v-if="result" class="exchange-view__message" data-gedcom-export-summary role="status">
+      <p>{{ result }}</p>
+      <p
+        v-if="lastGedcomExport && (lastGedcomExport.skippedCustomRelationships ?? 0) > 0"
+        class="exchange-view__loss-detail"
+      >
+        {{
+          t('已跳过 {0} 条自定义或关联关系（GEDCOM 不支持此类关系，完整备份请使用 .blp 项目包）。', [
+            lastGedcomExport.skippedCustomRelationships,
+          ])
+        }}
+      </p>
+    </div>
   </section>
 </template>
 
@@ -241,7 +307,11 @@ watch(() => route.params.format, (nextFormat) => {
 .exchange-card__copy p, .exchange-card__copy h2 { margin: 0; }
 .exchange-card__copy h2 { margin-top: var(--space-1); font-family: var(--font-heading); }
 .exchange-card__copy > span { display: block; max-width: 38rem; margin-top: var(--space-2); color: var(--color-muted); line-height: 1.6; }
-.exchange-card__overwrite, .exchange-card__project { grid-column: 2 / -1; }
+.exchange-card__overwrite, .exchange-card__project, .exchange-card__loss-notice { grid-column: 2 / -1; }
+.exchange-card__loss-notice { display: grid; gap: var(--space-1); padding: var(--space-3) var(--space-4); border: 1px solid color-mix(in srgb, var(--color-warning) 35%, var(--color-border)); border-radius: var(--radius-sm); background: var(--color-warning-surface); color: var(--color-warning); font-size: .875rem; line-height: 1.5; }
+.exchange-card__loss-notice p { margin: 0; }
+.exchange-view__message p { margin: 0; }
+.exchange-view__loss-detail { margin-top: var(--space-2) !important; color: var(--color-warning); font-size: .875rem; }
 .exchange-card__overwrite { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-3); border-radius: var(--radius-sm); background: var(--color-muted-surface); cursor: pointer; }
 .exchange-card__overwrite input { margin-top: .2rem; }
 .exchange-card__overwrite span { display: grid; gap: .2rem; }
@@ -254,7 +324,7 @@ watch(() => route.params.format, (nextFormat) => {
 .exchange-view__message--error { border-color: color-mix(in srgb, var(--color-danger) 35%, var(--color-border)); background: var(--color-danger-surface); color: var(--color-danger); }
 @media (max-width: 46rem) {
   .exchange-card { grid-template-columns: auto minmax(0, 1fr); align-items: start; }
-  .exchange-card > :deep(.base-button), .exchange-card__overwrite, .exchange-card__project { grid-column: 1 / -1; }
+  .exchange-card > :deep(.base-button), .exchange-card__overwrite, .exchange-card__project, .exchange-card__loss-notice { grid-column: 1 / -1; }
   .exchange-card > :deep(.base-button) { width: 100%; }
 }
 @media (max-width: 38rem) { .exchange-view__mode-switch, .exchange-view__format-options { grid-template-columns: 1fr; } }

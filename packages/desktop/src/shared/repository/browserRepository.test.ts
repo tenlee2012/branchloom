@@ -153,6 +153,7 @@ describe('BrowserPrototypeRepository browser persistence', () => {
     for (const key of ['coverUrl', 'defaultPersonId', 'lastBackupAt', 'backupSchedule']) {
       state.projects[0]![key] = null
     }
+    state.projects[0]!.displayStyle = { theme: 'studio', edgeRouting: null }
 
     const main = parsePrototypeState(JSON.stringify(state))
     const snapshots = parseSnapshotPayloads(JSON.stringify({ snapshot: state }))
@@ -162,7 +163,15 @@ describe('BrowserPrototypeRepository browser persistence', () => {
       expect(project.defaultPersonId).toBeUndefined()
       expect(project.lastBackupAt).toBeUndefined()
       expect(project.backupSchedule).toBeUndefined()
+      expect(project.displayStyle).toEqual({ theme: 'studio' })
     }
+
+    state.projects[0]!.displayStyle = null
+    expect(parsePrototypeState(JSON.stringify(state)).projects[0]!.displayStyle).toBeUndefined()
+
+    state.projects[0]!.displayStyle = { theme: 'neon' }
+    expect(() => parsePrototypeState(JSON.stringify(state)))
+      .toThrow('本地资料格式不受支持或内容无效')
   })
 
   it.each([

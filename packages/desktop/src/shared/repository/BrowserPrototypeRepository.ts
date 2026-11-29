@@ -2,10 +2,21 @@ import { t } from '../i18n'
 import { compareGenealogyDates, normalizeIsoDate, validateLifeDates } from '../domain/date'
 import type { PublicationRequest } from '../domain/publication'
 import { findDuplicateNameEvidence } from '../domain/duplicateInspection'
+import { isValidProjectDisplayStyle, normalizeProjectDisplayStyle } from '../domain/displayStyle'
 import { eventTypeLabel } from '../domain/eventTypes'
 import { isPlaceCoordinates } from '../domain/placeCoordinates'
 import { getNameSearchRank, getPrimaryName, getPrimaryNameRecord, personNameTypeLabels } from '../domain/personNames'
-import { hasAncestorCycle, validateRelationship } from '../domain/relationships'
+import {
+  getRelationTypePreset,
+  normalizeRelationTypeName,
+  sortRelationTypes,
+  validateRelationType,
+} from '../domain/relationTypes'
+import {
+  inspectRelationshipNotices,
+  normalizeRelationshipEndpoints,
+  validateRelationship,
+} from '../domain/relationships'
 import { createPersonMergePreview } from '../domain/personMerge'
 import { traverseFamilyGraph } from '../domain/familyGraph'
 import type {
@@ -34,6 +45,10 @@ import type {
   Project,
   ProjectSummary,
   PrototypeState,
+  RelationType,
+  RelationTypePresetImportResult,
+  RelationTypePresetKey,
+  RelationTypeUsage,
   Relationship,
   RestoreResult,
   Snapshot,
@@ -68,7 +83,7 @@ export interface BrowserPrototypeRepositoryOptions {
 
 const HISTORY_LIMIT = 100
 const DERIVED_ISSUE_CODES = new Set([
-  'self-parent', 'self-partner', 'ancestor-cycle', 'duplicate-relationship',
+  'self-relationship', 'self-parent', 'self-partner', 'ancestor-cycle', 'duplicate-relationship',
   'death-before-birth', 'event-outside-lifespan', 'missing-attachment',
   'damaged-attachment', 'unused-source', 'possible-duplicate', 'incomplete-date',
   'missing-place', 'uncertain-event-date',
@@ -204,7 +219,13 @@ export class BrowserPrototypeRepository implements BranchloomRepository {
     if (input.operation === 'context') {
       const project = await this.getProject(input.projectId)
       const people = await this.listPeople(input.projectId, { page: 1, pageSize: 100_000, sort: 'name' })
-      return { revision: 0, project, people: people.items, attachments: await this.listAttachments(input.projectId) } as T
+      return {
+        revision: 0,
+        project,
+        people: people.items,
+        attachments: await this.listAttachments(input.projectId),
+        relationTypes: await this.listRelationTypes(input.projectId),
+      } as T
     }
     throw new RepositoryError('storage', t('编印需要本地资料服务，请通过有谱应用或 Web 开发启动命令打开'))
   }
@@ -315,6 +336,12 @@ export class BrowserPrototypeRepository implements BranchloomRepository {
     if (nextProject.backupSchedule
       && !['off', 'daily', 'weekly'].includes(nextProject.backupSchedule)) {
       this.validation('Project backup schedule is invalid')
+    }
+    if (nextProject.displayStyle !== undefined) {
+      if (!isValidProjectDisplayStyle(nextProject.displayStyle)) {
+        this.validation(t('项目显示风格设置无效'))
+      }
+      nextProject.displayStyle = normalizeProjectDisplayStyle(nextProject.displayStyle)
     }
     if (nextProject.defaultPersonId) {
       this.requirePersonInProject(nextProject.defaultPersonId, projectId)
@@ -716,6 +743,128 @@ export class BrowserPrototypeRepository implements BranchloomRepository {
     this.commit(next)
   }
 
+  async listRelationTypes(projectId: UUID): Promise<RelationType[]> {
+    this.requireProject(projectId)
+    return cloneValue(sortRelationTypes(
+      (this.state.relationTypes ?? []).filter((item) => item.projectId === projectId),
+    ))
+  }
+
+  async saveRelationType(
+    relationType: RelationType,
+    expectedRevision?: number,
+  ): Promise<RelationType> {
+    const value = cloneValue(relationType)
+    const currentList = this.state.relationTypes ?? []
+    this.validateEntityProject(currentList, value)
+    value.name = value.name.trim()
+    value.fromRole = value.fromRole.trim()
+    value.toRole = value.toRole.trim()
+    value.description = value.description.trim()
+    const existingRecord = currentList.find(({ id }) => id === value.id)
+    if (existingRecord && expectedRevision !== undefined && (existingRecord.revision ?? 1) !== expectedRevision) {
+      throw new RepositoryError('conflict', t('关系类型已被更新，请刷新后重试。'))
+    }
+    const isReferenced = this.state.relationships.some(
+      (rel) => rel.projectId === value.projectId && rel.relationTypeId === value.id,
+    )
+    const errorMessage = validateRelationType(value, currentList, { existingRecord, isReferenced })
+    if (errorMessage) this.validation(errorMessage)
+    const timestamp = this.now()
+    const saved: RelationType = {
+      ...value,
+      revision: existingRecord ? (existingRecord.revision ?? 1) + 1 : 1,
+      createdAt: existingRecord?.createdAt ?? (value.createdAt || timestamp),
+      updatedAt: timestamp,
+    }
+    const next = cloneValue(this.state)
+    next.relationTypes = upsert(next.relationTypes ?? [], saved)
+    this.commit(next)
+    return cloneValue(saved)
+  }
+
+  async getRelationTypeUsage(projectId: UUID, relationTypeId: UUID): Promise<RelationTypeUsage> {
+    const project = this.requireProject(projectId)
+    const existing = (this.state.relationTypes ?? []).find(
+      (item) => item.id === relationTypeId && item.projectId === projectId,
+    )
+    if (!existing) this.notFound('RelationType', relationTypeId)
+    const relationships = this.state.relationships.filter(
+      (rel) => rel.projectId === projectId && rel.relationTypeId === relationTypeId,
+    ).length
+    const publicationPlans = (project.publicationPlans ?? []).filter((plan) =>
+      (plan.scope.customRelationTypeIds ?? []).includes(relationTypeId)
+      || (plan.chart.associationLineTypeIds ?? []).includes(relationTypeId)).length
+    return { relationships, publicationPlans }
+  }
+
+  async deleteRelationType(projectId: UUID, relationTypeId: UUID): Promise<void> {
+    const usage = await this.getRelationTypeUsage(projectId, relationTypeId)
+    if (usage.relationships > 0) {
+      throw new RepositoryError(
+        'conflict',
+        t('RELATION_TYPE_IN_USE：该关系类型仍被 {0} 条人物关系引用，请先修改或删除对应关系。', [usage.relationships]),
+        { detailCode: 'RELATION_TYPE_IN_USE' },
+      )
+    }
+    const next = cloneValue(this.state)
+    next.relationTypes = (next.relationTypes ?? []).filter(({ id }) => id !== relationTypeId)
+    this.commit(next)
+  }
+
+  async importRelationTypePreset(
+    projectId: UUID,
+    presetKey: RelationTypePresetKey | string,
+  ): Promise<RelationTypePresetImportResult> {
+    this.requireProject(projectId)
+    const preset = getRelationTypePreset(presetKey)
+    if (!preset) {
+      this.validation(t('未找到指定的关系类型预设包：{0}', [presetKey]))
+    }
+    const existing = (this.state.relationTypes ?? []).filter((item) => item.projectId === projectId)
+    const existingKeys = new Set(
+      existing.map((item) => `${item.topology}\0${normalizeRelationTypeName(item.name)}`),
+    )
+    const timestamp = this.now()
+    const created: RelationType[] = []
+    const skippedNames: string[] = []
+    const next = cloneValue(this.state)
+    const nextList = [...(next.relationTypes ?? [])]
+
+    for (const entry of preset.entries) {
+      const key = `${entry.topology}\0${normalizeRelationTypeName(entry.name)}`
+      if (existingKeys.has(key)) {
+        skippedNames.push(entry.name)
+        continue
+      }
+      const record: RelationType = {
+        id: this.idFactory(),
+        projectId,
+        revision: 1,
+        topology: entry.topology,
+        name: entry.name,
+        direction: entry.direction,
+        fromRole: entry.fromRole,
+        toRole: entry.toRole,
+        lineStyle: entry.lineStyle,
+        colorToken: entry.colorToken,
+        description: entry.description,
+        sortOrder: entry.sortOrder,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      }
+      existingKeys.add(key)
+      nextList.push(record)
+      created.push(record)
+    }
+
+    if (created.length > 0) {
+      next.relationTypes = nextList
+      this.commit(next)
+    }
+    return cloneValue({ created: sortRelationTypes(created), skippedNames })
+  }
+
   async listRelationships(projectId: UUID): Promise<Relationship[]> {
     this.requireProject(projectId)
     return cloneValue(this.state.relationships.filter((item) => item.projectId === projectId))
@@ -730,13 +879,21 @@ export class BrowserPrototypeRepository implements BranchloomRepository {
   }
 
   async saveRelationship(relationship: Relationship): Promise<Relationship> {
-    const value = cloneValue(relationship)
+    const projectRelationTypes = (this.state.relationTypes ?? []).filter(
+      ({ projectId }) => projectId === relationship.projectId,
+    )
+    const value = normalizeRelationshipEndpoints(cloneValue(relationship), projectRelationTypes)
+    if (value.tradition !== undefined) {
+      const trimmed = value.tradition.trim()
+      if (trimmed) value.tradition = trimmed
+      else delete value.tradition
+    }
     this.validateEntityProject(this.state.relationships, value)
     this.requirePersonInProject(value.fromPersonId, value.projectId)
     this.requirePersonInProject(value.toPersonId, value.projectId)
     this.optionalPlace(value.placeId, value.projectId)
     this.requireSources(value.sourceIds, value.projectId)
-    const issue = validateRelationship(value, this.state.relationships)
+    const issue = validateRelationship(value, this.state.relationships, projectRelationTypes)
     if (issue?.severity === 'error') this.validation(issue.message)
     const next = cloneValue(this.state)
     next.relationships = upsert(next.relationships, value)
@@ -786,7 +943,18 @@ export class BrowserPrototypeRepository implements BranchloomRepository {
 
     const next = cloneValue(this.state)
     next.people.push(nextPerson)
-    for (const entry of nextRelationships) {
+    const projectRelationTypes = (next.relationTypes ?? []).filter(
+      ({ projectId }) => projectId === nextPerson.projectId,
+    )
+    let savedPrimaryRelationship = nextRelationship
+    for (let index = 0; index < nextRelationships.length; index += 1) {
+      const rawEntry = nextRelationships[index]!
+      const entry = normalizeRelationshipEndpoints(rawEntry, projectRelationTypes)
+      if (entry.tradition !== undefined) {
+        const trimmed = entry.tradition.trim()
+        if (trimmed) entry.tradition = trimmed
+        else delete entry.tradition
+      }
       this.validateEntityProject(next.relationships, entry)
       if (next.relationships.some(({ id }) => id === entry.id)) {
         this.validation('Quick-add requires a new relationship id')
@@ -801,12 +969,13 @@ export class BrowserPrototypeRepository implements BranchloomRepository {
       this.requirePersonInStateProject(next, entry.toPersonId, entry.projectId)
       this.optionalPlace(entry.placeId, entry.projectId)
       this.requireSources(entry.sourceIds, entry.projectId)
-      const issue = validateRelationship(entry, next.relationships)
+      const issue = validateRelationship(entry, next.relationships, projectRelationTypes)
       if (issue?.severity === 'error') this.validation(issue.message)
       next.relationships.push(entry)
+      if (index === 0) savedPrimaryRelationship = entry
     }
     this.commit(next)
-    return cloneValue({ person: nextPerson, relationship: nextRelationship })
+    return cloneValue({ person: nextPerson, relationship: savedPrimaryRelationship })
   }
 
   async listEvents(projectId: UUID): Promise<FamilyEvent[]> {
@@ -1143,11 +1312,13 @@ export class BrowserPrototypeRepository implements BranchloomRepository {
     const projectId = keep.projectId
     this.requireProject(projectId)
 
+    const projectRelationTypes = (this.state.relationTypes ?? []).filter(({ projectId: id }) => id === projectId)
     let preview
     try {
       preview = createPersonMergePreview({
         people: this.state.people.filter(({ projectId: id }) => id === projectId),
         relationships: this.state.relationships.filter(({ projectId: id }) => id === projectId),
+        relationTypes: projectRelationTypes,
         events: this.state.events.filter(({ projectId: id }) => id === projectId),
         citations: this.state.citations.filter(({ projectId: id }) => id === projectId),
         attachmentLinks: this.state.attachmentLinks.filter(({ projectId: id }) => id === projectId),
@@ -1163,10 +1334,9 @@ export class BrowserPrototypeRepository implements BranchloomRepository {
     this.optionalPlace(preview.retainedPerson.birthPlaceId, projectId)
     this.optionalPlace(preview.retainedPerson.deathPlaceId, projectId)
     for (const relationship of preview.relationships) {
-      const issue = validateRelationship(relationship, preview.relationships)
+      const issue = validateRelationship(relationship, preview.relationships, projectRelationTypes)
       if (issue?.severity === 'error') this.validation(issue.message)
     }
-    if (hasAncestorCycle(preview.relationships)) this.validation(t('人物关系图存在祖先循环。'))
 
     const transactionTimestamp = this.now()
     const retainedPerson = { ...cloneValue(preview.retainedPerson), updatedAt: transactionTimestamp }
@@ -1271,9 +1441,10 @@ export class BrowserPrototypeRepository implements BranchloomRepository {
         }
       }
     }
+    const projectRelationTypes = (this.state.relationTypes ?? []).filter((item) => item.projectId === projectId)
     const relationships = this.state.relationships.filter((relationship) => relationship.projectId === projectId)
     for (const relationship of relationships) {
-      const issue = validateRelationship(relationship, relationships)
+      const issue = validateRelationship(relationship, relationships, projectRelationTypes)
       if (issue) issues.push(issue)
       if (dateLooksIncomplete(relationship.start) || dateLooksIncomplete(relationship.end)) {
         issues.push(issueFactory('warning', 'incomplete-date', t('关系日期无法解析或不完整，请核对原始记录。'), 'relationship', relationship.id))
@@ -1282,17 +1453,7 @@ export class BrowserPrototypeRepository implements BranchloomRepository {
         issues.push(issueFactory('warning', 'missing-place', t('关系地点记录不完整。'), 'relationship', relationship.id))
       }
     }
-    if (hasAncestorCycle(relationships) && !issues.some(({ code }) => code === 'ancestor-cycle')) {
-      const cycleTarget = relationships.find((relationship) =>
-        relationship.category === 'parent' &&
-        (relationship.type === 'biological' || relationship.type === 'adoptive'))
-      if (cycleTarget) {
-        issues.push(issueFactory(
-          'error', 'ancestor-cycle', t('父母关系形成明显的祖先环路，必须先修正结构。'),
-          'relationship', cycleTarget.id,
-        ))
-      }
-    }
+    issues.push(...inspectRelationshipNotices(relationships))
     const activePeople = new Map(this.state.people
       .filter(({ projectId: id, deletedAt }) => id === projectId && !deletedAt)
       .map((person) => [person.id, person]))
@@ -1705,6 +1866,9 @@ export class BrowserPrototypeRepository implements BranchloomRepository {
     next.organizations = restoreScoped(current.organizations, payload.organizations, projectId)
     next.careers = restoreScoped(current.careers, payload.careers, projectId)
     next.personTitles = restoreScoped(current.personTitles, payload.personTitles, projectId)
+    if (current.relationTypes || payload.relationTypes) {
+      next.relationTypes = restoreScoped(current.relationTypes ?? [], payload.relationTypes ?? [], projectId)
+    }
     next.relationships = restoreScoped(current.relationships, payload.relationships, projectId)
     next.events = restoreScoped(current.events, payload.events, projectId)
     next.places = restoreScoped(current.places, payload.places, projectId)
@@ -1878,6 +2042,9 @@ export class BrowserPrototypeRepository implements BranchloomRepository {
     next.organizations = next.organizations.filter(({ projectId: id }) => id !== projectId)
     next.careers = next.careers.filter(({ projectId: id }) => id !== projectId)
     next.personTitles = next.personTitles.filter(({ projectId: id }) => id !== projectId)
+    if (next.relationTypes) {
+      next.relationTypes = next.relationTypes.filter(({ projectId: id }) => id !== projectId)
+    }
     next.relationships = next.relationships.filter(({ projectId: id }) => id !== projectId)
     next.events = next.events.filter(({ projectId: id }) => id !== projectId)
     next.places = next.places.filter(({ projectId: id }) => id !== projectId)
